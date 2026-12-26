@@ -1,10 +1,11 @@
 import asyncio
+import json
 import logging
 import os
 import random
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional, List, Dict
 
 import aiosqlite
@@ -19,8 +20,9 @@ from aiogram.types import (
 )
 from aiogram.dispatcher.middlewares import BaseMiddleware
 from aiogram.utils import executor
-from aiogram.utils.exceptions import TelegramAPIError
+from aiogram.utils.exceptions import MessageNotModified, TelegramAPIError
 
+import timezones
 from texts import CHOOSE_LANGUAGE, COMMANDS, LANGUAGES, current_lang, t
 
 load_dotenv()
@@ -44,6 +46,11 @@ SECRET_ODDS = 10_000          # 1 in N spins
 SECRET_SHOP_ODDS = 137_000    # 1 in N shop visits
 SECRET_SHOP_PRICE = 23_000
 SECRET_OFFER_LIFETIME = 86400
+DAILY_SHOP_SLOTS = 3
+DAILY_SHOP_PRICES = {
+    "common": 200, "rare": 600, "epic": 1500, "legendary": 4000,
+    "mythic": 10_000, "secret": SECRET_SHOP_PRICE,
+}
 
 RARITIES = {
     "common": {"chance": 55, "emoji": "⚪"},
@@ -124,6 +131,10 @@ async def init_db():
                 "UPDATE users SET is_premium = 1 WHERE premium = 1 AND premium_until > ?",
                 (int(time.time()),)
             )
+        # NULL timezone means "not chosen yet" and is treated as UTC.
+        for column in ("timezone", "daily_shop_cards", "daily_shop_date"):
+            if column not in columns:
+                await db.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
         # One copy of each SECRET card per player, whichever way it arrives.
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS one_secret_per_owner "
@@ -332,6 +343,80 @@ async def buy_listing(market_id: int, buyer_id: int) -> str:
         await db.commit()
         return "ok"
 
+def roll_daily_shop() -> List[Dict]:
+    cards = []
+    while len(cards) < DAILY_SHOP_SLOTS:
+        if random.randrange(SECRET_SHOP_ODDS) == 0:
+            card = random.choice(SECRET_CARDS)
+        else:
+            card = get_random_card()
+        name, universe, rarity, power = card
+        if any(c["name"] == name for c in cards):
+            continue
+        cards.append({
+            "name": name, "universe": universe, "rarity": rarity, "power": power,
+            "price": DAILY_SHOP_PRICES[rarity], "sold": False,
+        })
+    return cards
+
+def shop_is_current(shop_date: Optional[str], tz: Optional[str], now: float) -> bool:
+    # ">=" rather than "==": moving to an earlier time zone must not reroll the shop.
+    return bool(shop_date) and shop_date >= timezones.local_date(tz, now).isoformat()
+
+async def get_daily_shop(user_id: int):
+    """Returns (cards, shop_date, seconds_until_refresh), generating a new day's shop if due."""
+    now = time.time()
+    user = await get_user(user_id)
+    tz = user["timezone"]
+    if not shop_is_current(user["daily_shop_date"], tz, now):
+        async with aiosqlite.connect(DB_PATH) as db:
+            # Only replace the shop we looked at, so two quick opens can't roll twice.
+            await db.execute(
+                "UPDATE users SET daily_shop_cards = ?, daily_shop_date = ? "
+                "WHERE user_id = ? AND daily_shop_date IS ?",
+                (json.dumps(roll_daily_shop()), timezones.local_date(tz, now).isoformat(),
+                 user_id, user["daily_shop_date"])
+            )
+            await db.commit()
+        user = await get_user(user_id)
+    shop_date = user["daily_shop_date"]
+    left = timezones.seconds_until_day_after(date.fromisoformat(shop_date), tz, now)
+    return json.loads(user["daily_shop_cards"]), shop_date, left
+
+async def buy_daily_card(user_id: int, shop_date: str, slot: int) -> str:
+    """Returns "ok", "expired", "sold", "poor" or "owned". Nothing changes unless "ok"."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        # Lock before reading, so the same slot can't be bought twice.
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute(
+            "SELECT coins, timezone, daily_shop_cards, daily_shop_date FROM users WHERE user_id = ?", (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or row[3] != shop_date or not shop_is_current(row[3], row[1], time.time()):
+            return "expired"  # closing without commit rolls back
+        coins, cards = row[0], json.loads(row[2])
+        if not 0 <= slot < len(cards):
+            return "expired"
+        card = cards[slot]
+        if card["sold"]:
+            return "sold"
+        if coins < card["price"]:
+            return "poor"
+        try:
+            await db.execute(
+                "INSERT INTO cards (owner_id, name, universe, rarity, power, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, card["name"], card["universe"], card["rarity"], card["power"], int(time.time()))
+            )
+        except sqlite3.IntegrityError:
+            return "owned"
+        card["sold"] = True
+        await db.execute(
+            "UPDATE users SET coins = coins - ?, daily_shop_cards = ? WHERE user_id = ?",
+            (card["price"], json.dumps(cards), user_id)
+        )
+        await db.commit()
+        return "ok"
+
 async def find_users(query: str) -> List[Dict]:
     """Find players by Telegram ID or @username."""
     query = query.strip()
@@ -479,6 +564,14 @@ CARD_POOL = [
     ("Yuji", "Jujutsu Kaisen", "epic", 5700),
     ("Ichigo", "Bleach", "legendary", 8000),
     ("Light", "Death Note", "legendary", 7500),
+    ("Amber", "Genshin Impact", "common", 1500),
+    ("Konohamaru", "Naruto", "common", 1300),
+    ("Krillin", "Dragon Ball", "common", 1800),
+    ("Usopp", "One Piece", "common", 1600),
+    ("Sasha", "Attack on Titan", "common", 1700),
+    ("Murata", "Demon Slayer", "common", 1100),
+    ("Kon", "Bleach", "common", 1000),
+    ("Matsuda", "Death Note", "common", 900),
 ]
 
 # Separate from CARD_POOL so chests, the shop tiers and /givecard never hand them out.
@@ -534,6 +627,7 @@ def shop_kb(secret_name: str = None):
     for index, card in enumerate(SECRET_CARDS):
         if card[0] == secret_name:
             kb.add(InlineKeyboardButton(f"🌌 {secret_name} — {SECRET_SHOP_PRICE:,}🪙", callback_data=f"secret:{index}"))
+    kb.add(InlineKeyboardButton(t("daily_shop_btn"), callback_data="dailyopen"))
     return kb
 
 def market_main_kb():
@@ -600,7 +694,8 @@ class LanguageMiddleware(BaseMiddleware):
         # A command while the admin panel waits for a player leaves that mode.
         if message.is_command():
             state = dp.current_state(chat=message.chat.id, user=message.from_user.id)
-            if await state.get_state() == AdminStates.waiting_player.state:
+            waiting = (AdminStates.waiting_player.state, TimezoneStates.waiting_zone.state)
+            if await state.get_state() in waiting:
                 await state.finish()
 
     async def on_pre_process_callback_query(self, callback: types.CallbackQuery, data: dict):
@@ -787,7 +882,11 @@ async def cmd_name(message: types.Message):
 
 @dp.message_handler(commands=["settings"])
 async def cmd_settings(message: types.Message):
-    await message.answer(t("settings"), reply_markup=language_kb())
+    await create_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
+    user = await get_user(message.from_user.id)
+    kb = language_kb()
+    kb.add(InlineKeyboardButton(t("timezone_btn"), callback_data="tzmenu"))
+    await message.answer(t("settings", zone=zone_label(user["timezone"])), reply_markup=kb)
 
 @dp.message_handler(commands=["top"])
 async def cmd_top(message: types.Message):
@@ -1387,6 +1486,127 @@ async def admin_clear_player(message: types.Message, state: FSMContext):
     await state.finish()
     await message.answer(t("profile_cleared", id=player_id))
 
+# ---------- TIME ZONE & DAILY SHOP ----------
+class TimezoneStates(StatesGroup):
+    waiting_zone = State()
+
+def zone_label(zone: Optional[str]) -> str:
+    name = zone or "UTC"
+    # Fixed offsets and plain UTC already say what their offset is.
+    return name if name.startswith("UTC") else f"{name} ({timezones.utc_offset(name)})"
+
+def timezone_kb():
+    kb = InlineKeyboardMarkup(row_width=2)
+    buttons = []
+    for zone, en, ru in timezones.POPULAR:
+        city = ru if current_lang.get() == "ru" else en
+        label = city if zone == "UTC" else f"{city} ({timezones.utc_offset(zone)})"
+        buttons.append(InlineKeyboardButton(label, callback_data=f"tz:{zone}"))
+    kb.add(*buttons)
+    kb.add(InlineKeyboardButton(t("cancel_btn"), callback_data="tzcancel"))
+    return kb
+
+async def ask_timezone(message: types.Message, user_id: int, open_shop: bool):
+    state = dp.current_state(chat=message.chat.id, user=user_id)
+    await state.set_state(TimezoneStates.waiting_zone.state)
+    await state.set_data({"open_shop": open_shop})
+    await message.answer(t("timezone_ask"), reply_markup=timezone_kb())
+
+async def save_timezone(message: types.Message, user: types.User, zone: str, state: FSMContext):
+    await create_user(user.id, user.username, user.full_name)
+    await update_user(user.id, timezone=zone)
+    open_shop = (await state.get_data()).get("open_shop")
+    await state.finish()
+    await message.answer(t("timezone_saved", zone=zone_label(zone)))
+    if open_shop:
+        await show_daily_shop(message, user)
+
+async def daily_shop_view(user_id: int):
+    cards, shop_date, left = await get_daily_shop(user_id)
+    user = await get_user(user_id)
+    text = t("daily_shop", left=format_hms(left), zone=zone_label(user["timezone"]), coins=user["coins"])
+    kb = InlineKeyboardMarkup(row_width=1)
+    for slot, card in enumerate(cards):
+        number, price = slot + 1, f"{card['price']:,}"
+        status = t("sold") if card["sold"] else f"{price}🪙"
+        text += t(
+            "daily_line", number=number, emoji=RARITIES[card["rarity"]]["emoji"], name=card["name"],
+            universe=card["universe"], rarity=rarity_name(card["rarity"]), power=card["power"], status=status
+        )
+        label = f"#{number} {t('sold')}" if card["sold"] else t("daily_buy_btn", number=number, price=price)
+        kb.add(InlineKeyboardButton(label, callback_data=f"daily:{user_id}:{shop_date}:{slot}"))
+    kb.add(InlineKeyboardButton(t("daily_refresh_btn"), callback_data=f"dailyref:{user_id}"))
+    return text, kb
+
+async def show_daily_shop(message: types.Message, user: types.User):
+    await create_user(user.id, user.username, user.full_name)
+    if not (await get_user(user.id))["timezone"]:
+        await ask_timezone(message, user.id, open_shop=True)
+        return
+    text, kb = await daily_shop_view(user.id)
+    await message.answer(text, reply_markup=kb)
+
+async def redraw_daily_shop(callback: types.CallbackQuery):
+    text, kb = await daily_shop_view(callback.from_user.id)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except MessageNotModified:
+        pass
+
+@dp.message_handler(commands=["dailyshop"])
+async def cmd_daily_shop(message: types.Message):
+    await show_daily_shop(message, message.from_user)
+
+@dp.callback_query_handler(lambda c: c.data == "dailyopen", state="*")
+async def open_daily_shop(callback: types.CallbackQuery):
+    await show_daily_shop(callback.message, callback.from_user)
+    await callback.answer()
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith(("daily:", "dailyref:")))
+async def daily_shop_action(callback: types.CallbackQuery):
+    parts = callback.data.split(":")
+    if int(parts[1]) != callback.from_user.id:
+        await callback.answer(t("not_your_shop"), show_alert=True)
+        return
+    if parts[0] == "dailyref":
+        await redraw_daily_shop(callback)
+        await callback.answer()
+        return
+    result = await buy_daily_card(callback.from_user.id, parts[2], int(parts[3]))
+    key = {
+        "ok": "purchase_ok", "expired": "daily_expired", "sold": "sold",
+        "poor": "not_enough_coins_alert", "owned": "secret_owned",
+    }[result]
+    if result in ("ok", "expired", "sold"):
+        await redraw_daily_shop(callback)
+    await callback.answer(t(key), show_alert=result != "ok")
+
+@dp.callback_query_handler(lambda c: c.data == "tzmenu", state="*")
+async def timezone_menu(callback: types.CallbackQuery):
+    await ask_timezone(callback.message, callback.from_user.id, open_shop=False)
+    await callback.answer()
+
+@dp.callback_query_handler(lambda c: c.data == "tzcancel", state="*")
+async def timezone_cancel(callback: types.CallbackQuery, state: FSMContext):
+    await state.finish()
+    await callback.message.edit_text(t("cancelled"))
+    await callback.answer()
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("tz:"), state="*")
+async def timezone_button(callback: types.CallbackQuery, state: FSMContext):
+    zone = timezones.parse_zone(callback.data[3:])
+    if zone:
+        await save_timezone(callback.message, callback.from_user, zone, state)
+    await callback.answer()
+
+@dp.message_handler(state=TimezoneStates.waiting_zone)
+async def timezone_typed(message: types.Message, state: FSMContext):
+    zone = timezones.parse_zone(message.text or "")
+    if not zone:
+        await message.answer(t("timezone_unknown"), reply_markup=timezone_kb())
+        return
+    await save_timezone(message, message.from_user, zone, state)
+
 # ---------- OLD KEYBOARD ----------
 # Chats keep the old bottom keyboard until a message removes it.
 OLD_BUTTONS = {
@@ -1410,9 +1630,22 @@ async def setup_command_menu():
     except TelegramAPIError:
         logging.exception("Could not set up the command menu")
 
+async def refresh_chat_commands():
+    """Per-chat menus override the default one, so new commands must be pushed to them."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT user_id, language FROM users WHERE language IS NOT NULL") as cur:
+            players = await cur.fetchall()
+    for user_id, lang in players:
+        try:
+            await bot.set_my_commands(bot_commands(lang), scope=BotCommandScopeChat(user_id))
+        except TelegramAPIError:
+            logging.warning("Could not refresh the command menu for chat %s", user_id)
+        await asyncio.sleep(0.1)
+
 async def on_startup(dp):
     await init_db()
     await setup_command_menu()
+    asyncio.create_task(refresh_chat_commands())
     print("Bot is running...")
 
 if __name__ == "__main__":

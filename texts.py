@@ -17,6 +17,7 @@ COMMANDS = [
     ("profile", "👤 Your profile", "👤 Ваш профиль"),
     ("top", "🏆 Top players", "🏆 Лучшие игроки"),
     ("shop", "🛒 Shop", "🛒 Магазин"),
+    ("dailyshop", "🗓 Daily card shop", "🗓 Ежедневный магазин карт"),
     ("dice", "🎲 Play dice", "🎲 Сыграть в кости"),
     ("quests", "📜 Daily quests", "📜 Ежедневные задания"),
     ("premium", "💎 Premium", "💎 Премиум"),
@@ -104,13 +105,13 @@ TEXTS = {
         "📖 <b>Command List</b>\n\n"
         "🎴 Cards: /random, /chest, /bonus, /quests\n"
         "👤 Profile: /profile, /name, /settings, /language, /top\n"
-        "💰 Economy: /shop, /market, /promo, /premium, /rob, /sell\n"
+        "💰 Economy: /shop, /dailyshop, /market, /promo, /premium, /rob, /sell\n"
         "🎲 Games: /dice, /duel, /lottery\n"
         "🎉 Fun: /rp, /marriage, /divorce, /quote, /sticker",
         "📖 <b>Список команд</b>\n\n"
         "🎴 Карты: /random, /chest, /bonus, /quests\n"
         "👤 Профиль: /profile, /name, /settings, /language, /top\n"
-        "💰 Экономика: /shop, /market, /promo, /premium, /rob, /sell\n"
+        "💰 Экономика: /shop, /dailyshop, /market, /promo, /premium, /rob, /sell\n"
         "🎲 Игры: /dice, /duel, /lottery\n"
         "🎉 Развлечения: /rp, /marriage, /divorce, /quote, /sticker",
     ),
@@ -165,9 +166,33 @@ TEXTS = {
     "name_usage": ("Usage: /name NewNickname", "Использование: /name НовыйНик"),
     "name_changed": ("✅ Nickname changed to: <b>{name}</b>", "✅ Никнейм изменён на: <b>{name}</b>"),
     "settings": (
-        "⚙️ <b>Settings</b>\n\n/name [nickname] — change nickname\n/profile — view profile\n\n🌐 Language:",
-        "⚙️ <b>Настройки</b>\n\n/name [ник] — сменить никнейм\n/profile — открыть профиль\n\n🌐 Язык:",
+        "⚙️ <b>Settings</b>\n\n/name [nickname] — change nickname\n/profile — view profile\n🕒 Time zone: {zone}\n\n🌐 Language:",
+        "⚙️ <b>Настройки</b>\n\n/name [ник] — сменить никнейм\n/profile — открыть профиль\n🕒 Часовой пояс: {zone}\n\n🌐 Язык:",
     ),
+    "daily_shop_btn": ("🗓 Daily Card Shop", "🗓 Ежедневный магазин"),
+    "timezone_btn": ("🕒 Time zone", "🕒 Часовой пояс"),
+    "timezone_ask": (
+        "🕒 Choose your time zone, or type your city or UTC offset (for example <code>+3</code>).",
+        "🕒 Выберите часовой пояс или напишите город или смещение от UTC (например, <code>+3</code>).",
+    ),
+    "timezone_unknown": (
+        "I don't know that one. Try a city, an offset like <code>+3</code>, or a button.",
+        "Не знаю такого. Напишите город, смещение вроде <code>+3</code> или нажмите кнопку.",
+    ),
+    "timezone_saved": ("✅ Time zone: {zone}", "✅ Часовой пояс: {zone}"),
+    "daily_shop": (
+        "🗓 <b>Daily Card Shop</b>\n⏳ New cards in <b>{left}</b>\n🕒 {zone}\n💰 Coins: <b>{coins}</b>🪙\n",
+        "🗓 <b>Ежедневный магазин карт</b>\n⏳ Новые карты через <b>{left}</b>\n🕒 {zone}\n💰 Монеты: <b>{coins}</b>🪙\n",
+    ),
+    "daily_line": (
+        "\n{number}. {emoji} <b>{name}</b> ({rarity})\n{universe} · power {power} · {status}\n",
+        "\n{number}. {emoji} <b>{name}</b> ({rarity})\n{universe} · сила {power} · {status}\n",
+    ),
+    "sold": ("✅ Sold", "✅ Куплено"),
+    "daily_buy_btn": ("Buy #{number} — {price}🪙", "Купить №{number} — {price}🪙"),
+    "daily_refresh_btn": ("🔄 Update timer", "🔄 Обновить таймер"),
+    "daily_expired": ("The shop has refreshed. Here are today's cards.", "Магазин обновился. Вот сегодняшние карты."),
+    "not_your_shop": ("This is another player's shop. Send /dailyshop.", "Это магазин другого игрока. Отправьте /dailyshop."),
     "top_empty": ("Top is empty.", "Топ пока пуст."),
     "top_title": ("🏆 <b>Top players by coins</b>\n\n", "🏆 <b>Лучшие игроки по монетам</b>\n\n"),
     "top_line": (
