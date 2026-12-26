@@ -45,6 +45,29 @@ TEXTS = {
     "rarity_epic": ("epic", "эпическая"),
     "rarity_legendary": ("legendary", "легендарная"),
     "rarity_mythic": ("mythic", "мифическая"),
+    "rarity_secret": ("secret", "секретная"),
+
+    "coins_earned": ("\n🪙 +{coins} Coins", "\n🪙 +{coins} монет"),
+    "secret_duplicate": (
+        "🌌 You rolled <b>{name}</b> again!\nSECRET cards are at maximum divine power and cannot be "
+        "upgraded or stacked.\n🪙 +{coins} Coins instead.",
+        "🌌 Снова выпала <b>{name}</b>!\nSECRET-карты обладают максимальной божественной силой: их нельзя "
+        "улучшить или накопить.\n🪙 Вместо карты +{coins} монет.",
+    ),
+    "secret_owned": ("You already own this SECRET card.", "У вас уже есть эта SECRET-карта."),
+    "shop_secret": (
+        "\n\n🌌 <b>A SECRET card appeared!</b>\n{name} — {price}🪙",
+        "\n\n🌌 <b>Появилась SECRET-карта!</b>\n{name} — {price}🪙",
+    ),
+    "offer_gone": ("This offer is no longer available.", "Это предложение уже недоступно."),
+    "secret_bought": ("🌌 <b>{name}</b> is yours!", "🌌 <b>{name}</b> теперь ваша!"),
+    "premium_active": ("✅ (until {date} UTC)", "✅ (до {date} UTC)"),
+    "premium_buy_btn": ("Buy {days} Days — {price} Coins", "Купить {days} дн. — {price} монет"),
+    "premium_bought": (
+        "✅ Premium extended by {days} days.\n💎 Premium: {status}",
+        "✅ Премиум продлён на {days} дн.\n💎 Премиум: {status}",
+    ),
+    "premium_outdated": ("This menu is out of date. Send /premium again.", "Меню устарело. Отправьте /premium ещё раз."),
 
     "keyboard_removed": (
         "⌨️ The buttons moved: use the <b>Menu</b> button or type /",
@@ -168,9 +191,12 @@ TEXTS = {
     "promo_ok": ("✅ Promo activated! +{coins}🪙", "✅ Промокод активирован! +{coins}🪙"),
     "promo_premium": ("\n💎 Premium for {days} days!", "\n💎 Премиум на {days} дн.!"),
     "premium": (
-        "💎 <b>Premium</b>\n\n• +50% rewards\n• Unique cards\n• Reduced cooldowns\n\nBuy via /promo or from admin.",
-        "💎 <b>Премиум</b>\n\n• +50% к наградам\n• Уникальные карты\n• Сокращённые перезарядки\n\n"
-        "Приобрести: через /promo или у администратора.",
+        "💎 <b>Premium</b>\n\n💰 Balance: <b>{coins}</b>🪙\n💎 Premium: {status}\n\n"
+        "Perks:\n• /random every 1.5 hours instead of 3\n• +50% Coins from card drops and /bonus\n"
+        "• Better Epic and Legendary drop rates",
+        "💎 <b>Премиум</b>\n\n💰 Баланс: <b>{coins}</b>🪙\n💎 Премиум: {status}\n\n"
+        "Преимущества:\n• /random каждые 1,5 часа вместо 3\n• +50% монет за карты и /bonus\n"
+        "• Выше шанс эпических и легендарных карт",
     ),
     "rob_wait": (
         "⏳ You can rob once per hour. {min} min left.",
