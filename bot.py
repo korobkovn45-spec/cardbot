@@ -368,7 +368,15 @@ def market_main_kb():
 
 # ====================== BOT ======================
 logging.basicConfig(level=logging.INFO)
-bot = Bot(token=BOT_TOKEN, parse_mode="HTML")
+class KeyboardRemovingBot(Bot):
+    """Every message without its own buttons also removes the old bottom keyboard."""
+
+    async def send_message(self, *args, reply_markup=None, **kwargs):
+        return await super().send_message(
+            *args, reply_markup=reply_markup or ReplyKeyboardRemove(), **kwargs
+        )
+
+bot = KeyboardRemovingBot(token=BOT_TOKEN, parse_mode="HTML")
 storage = MemoryStorage()
 dp = Dispatcher(bot, storage=storage)
 
@@ -420,16 +428,16 @@ async def cmd_start(message: types.Message):
     saved = (await get_user(user.id))["language"]
     if saved not in LANGUAGES:
         # One message can't carry both markups: drop the old keyboard, then ask.
-        await message.answer("👋", reply_markup=ReplyKeyboardRemove())
+        await message.answer("👋")
         await message.answer(CHOOSE_LANGUAGE, reply_markup=language_kb())
         return
     if message.chat.type == "private":
         await set_chat_commands(message.chat.id, saved)
-    await message.answer(t("welcome", name=user.full_name), reply_markup=ReplyKeyboardRemove())
+    await message.answer(t("welcome", name=user.full_name))
 
 @dp.message_handler(commands=["help"])
 async def cmd_help(message: types.Message):
-    await message.answer(t("help"), reply_markup=ReplyKeyboardRemove())
+    await message.answer(t("help"))
 
 @dp.message_handler(commands=["language"])
 async def cmd_language(message: types.Message):
@@ -1155,7 +1163,7 @@ OLD_BUTTONS = {
 
 @dp.message_handler(lambda m: m.text and m.text.lower() in OLD_BUTTONS)
 async def old_button(message: types.Message):
-    await message.answer(t("keyboard_removed"), reply_markup=ReplyKeyboardRemove())
+    await message.answer(t("keyboard_removed"))
     await OLD_BUTTONS[message.text.lower()](message)
 
 # ====================== START ======================
