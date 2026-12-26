@@ -2,7 +2,9 @@ import asyncio
 import logging
 import os
 import random
+import sqlite3
 import time
+from datetime import datetime, timezone
 from typing import Optional, List, Dict
 
 import aiosqlite
@@ -36,6 +38,12 @@ DUEL_MIN_BET = 50
 LOTTERY_TICKET = 100
 ROB_COOLDOWN = 3600
 SPIN_COOLDOWN = 3 * 3600
+PREMIUM_SPIN_COOLDOWN = 5400
+PREMIUM_PRICES = {7: 1000, 14: 2200, 30: 7900}  # days: coins
+SECRET_ODDS = 10_000          # 1 in N spins
+SECRET_SHOP_ODDS = 137_000    # 1 in N shop visits
+SECRET_SHOP_PRICE = 23_000
+SECRET_OFFER_LIFETIME = 86400
 
 RARITIES = {
     "common": {"chance": 55, "emoji": "⚪"},
@@ -43,7 +51,13 @@ RARITIES = {
     "epic": {"chance": 12, "emoji": "🟣"},
     "legendary": {"chance": 6, "emoji": "🟡"},
     "mythic": {"chance": 2, "emoji": "🔴"},
+    # Rolled separately (SECRET_ODDS), never through the percentages above.
+    "secret": {"chance": 0, "emoji": "🌌"},
 }
+# Share of Premium /random drops that are forced to be epic or legendary.
+PREMIUM_BOOST = 0.10
+# Coins paid for each card dropped by /random.
+DROP_COINS = {"common": 50, "rare": 100, "epic": 250, "legendary": 500, "mythic": 1000, "secret": 10_000}
 
 # On Railway the attached volume's path is set automatically; elsewhere use the working directory.
 DB_PATH = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."), "cardbot.db")
@@ -103,6 +117,25 @@ async def init_db():
         # NULL until the player picks a language, so /start knows to ask.
         if "language" not in columns:
             await db.execute("ALTER TABLE users ADD COLUMN language TEXT")
+        if "is_premium" not in columns:
+            await db.execute("ALTER TABLE users ADD COLUMN is_premium INTEGER NOT NULL DEFAULT 0")
+            # Keep Premium that was granted by promo codes before this column existed.
+            await db.execute(
+                "UPDATE users SET is_premium = 1 WHERE premium = 1 AND premium_until > ?",
+                (int(time.time()),)
+            )
+        # One copy of each SECRET card per player, whichever way it arrives.
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS one_secret_per_owner "
+            "ON cards (owner_id, name) WHERE rarity = 'secret'"
+        )
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS shop_offers (
+                user_id INTEGER PRIMARY KEY,
+                card_name TEXT,
+                expires_at INTEGER
+            )
+        """)
         await db.commit()
 
 async def get_user(user_id: int) -> Optional[Dict]:
@@ -143,31 +176,161 @@ async def add_card(owner_id: int, name: str, universe: str, rarity: str, power: 
         await db.commit()
         return cur.lastrowid
 
-async def spin_card(owner_id: int, name: str, universe: str, rarity: str, power: int):
-    """Award a card if the spin cooldown is over.
+async def spin_card(owner_id: int, card: tuple, cooldown: int, coins: int):
+    """Award a card and its coins if the spin cooldown is over.
 
-    Returns (card_id, 0) on success or (None, seconds_left).
+    Returns (card_id, 0) on success, (None, seconds_left) while cooling down,
+    or (None, 0) for a SECRET card the player already owns (coins only).
     """
+    name, universe, rarity, power = card
     now = int(time.time())  # Unix time, always UTC
     async with aiosqlite.connect(DB_PATH) as db:
         # Check and claim in one statement, so rapid repeated requests can't both pass.
         cur = await db.execute(
             "UPDATE users SET last_spin_time = ? "
             "WHERE user_id = ? AND (last_spin_time IS NULL OR last_spin_time <= ?)",
-            (now, owner_id, now - SPIN_COOLDOWN)
+            (now, owner_id, now - cooldown)
         )
         if cur.rowcount == 0:
             async with db.execute("SELECT last_spin_time FROM users WHERE user_id = ?", (owner_id,)) as sel:
                 row = await sel.fetchone()
             last = row[0] if row and row[0] else now
-            return None, max(1, last + SPIN_COOLDOWN - now)
-        # Same transaction: the cooldown is only spent if the card is saved.
-        cur = await db.execute(
-            "INSERT INTO cards (owner_id, name, universe, rarity, power, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (owner_id, name, universe, rarity, power, now)
+            return None, max(1, last + cooldown - now)
+        # Same transaction: the cooldown is only spent if the reward is saved.
+        try:
+            cur = await db.execute(
+                "INSERT INTO cards (owner_id, name, universe, rarity, power, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (owner_id, name, universe, rarity, power, now)
+            )
+            card_id = cur.lastrowid
+        except sqlite3.IntegrityError:
+            card_id = None
+        await db.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (coins, owner_id))
+        await db.commit()
+        return card_id, 0
+
+async def check_premium(user_id: int) -> Optional[int]:
+    """Clear expired Premium. Returns when active Premium ends, else None."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET is_premium = 0, premium_until = NULL "
+            "WHERE user_id = ? AND (premium_until IS NULL OR premium_until <= ?)",
+            (user_id, int(time.time()))
         )
         await db.commit()
-        return cur.lastrowid, 0
+        async with db.execute(
+            "SELECT premium_until FROM users WHERE user_id = ? AND is_premium = 1", (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return row[0] if row else None
+
+async def extend_premium(user_id: int, days: int):
+    """Add days on top of any time still left."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET is_premium = 1, premium_until = MAX(COALESCE(premium_until, 0), ?) + ? "
+            "WHERE user_id = ?",
+            (int(time.time()), days * 86400, user_id)
+        )
+        await db.commit()
+
+async def purchase_premium(user_id: int, days: int, seen_until: int) -> str:
+    """Buy Premium with coins. Returns "ok", "poor" or "outdated".
+
+    `seen_until` is the expiry shown with the button. It changes on purchase,
+    so a double tap can't charge twice.
+    """
+    price, now = PREMIUM_PRICES[days], int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "UPDATE users SET coins = coins - ?, is_premium = 1, "
+            "premium_until = MAX(COALESCE(premium_until, 0), ?) + ? "
+            "WHERE user_id = ? AND coins >= ? "
+            "AND (CASE WHEN premium_until > ? THEN premium_until ELSE 0 END) = ?",
+            (price, now, days * 86400, user_id, price, now, seen_until)
+        )
+        await db.commit()
+        if cur.rowcount:
+            return "ok"
+        async with db.execute("SELECT coins FROM users WHERE user_id = ?", (user_id,)) as sel:
+            row = await sel.fetchone()
+        return "poor" if not row or row[0] < price else "outdated"
+
+async def shop_offer(user_id: int) -> Optional[str]:
+    """The SECRET card in this player's shop, rolling for a new one if there is none."""
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM shop_offers WHERE expires_at <= ?", (now,))
+        await db.commit()
+        async with db.execute("SELECT card_name FROM shop_offers WHERE user_id = ?", (user_id,)) as cur:
+            row = await cur.fetchone()
+        if row:
+            return row[0]
+        if random.randrange(SECRET_SHOP_ODDS) != 0:
+            return None
+        name = random.choice(SECRET_CARDS)[0]
+        await db.execute(
+            "INSERT OR REPLACE INTO shop_offers (user_id, card_name, expires_at) VALUES (?, ?, ?)",
+            (user_id, name, now + SECRET_OFFER_LIFETIME)
+        )
+        await db.commit()
+        return name
+
+async def buy_secret(user_id: int, card: tuple) -> str:
+    """Returns "ok", "gone", "poor" or "owned". Nothing changes unless "ok"."""
+    name, universe, rarity, power = card
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "DELETE FROM shop_offers WHERE user_id = ? AND card_name = ? AND expires_at > ?",
+            (user_id, name, now)
+        )
+        if cur.rowcount == 0:
+            return "gone"
+        cur = await db.execute(
+            "UPDATE users SET coins = coins - ? WHERE user_id = ? AND coins >= ?",
+            (SECRET_SHOP_PRICE, user_id, SECRET_SHOP_PRICE)
+        )
+        if cur.rowcount == 0:
+            return "poor"  # closing without commit rolls back
+        try:
+            await db.execute(
+                "INSERT INTO cards (owner_id, name, universe, rarity, power, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, name, universe, rarity, power, now)
+            )
+        except sqlite3.IntegrityError:
+            return "owned"
+        await db.commit()
+        return "ok"
+
+async def buy_listing(market_id: int, buyer_id: int) -> str:
+    """Move coins and card together. Returns "ok", "gone", "poor" or "owned"."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT seller_id, card_id, price FROM market WHERE id = ?", (market_id,)) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return "gone"
+        seller_id, card_id, price = row
+        cur = await db.execute("DELETE FROM market WHERE id = ?", (market_id,))
+        if cur.rowcount == 0:
+            return "gone"
+        cur = await db.execute(
+            "UPDATE users SET coins = coins - ? WHERE user_id = ? AND coins >= ?",
+            (price, buyer_id, price)
+        )
+        if cur.rowcount == 0:
+            return "poor"  # closing without commit rolls back
+        try:
+            cur = await db.execute(
+                "UPDATE cards SET owner_id = ? WHERE id = ? AND owner_id = ?", (buyer_id, card_id, seller_id)
+            )
+        except sqlite3.IntegrityError:
+            return "owned"
+        if cur.rowcount == 0:
+            return "gone"
+        await db.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (price, seller_id))
+        await db.commit()
+        return "ok"
 
 async def find_users(query: str) -> List[Dict]:
     """Find players by Telegram ID or @username."""
@@ -187,6 +350,7 @@ async def delete_user(user_id: int):
     """Remove a player and everything they own, in one transaction."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM market WHERE seller_id = ?", (user_id,))
+        await db.execute("DELETE FROM shop_offers WHERE user_id = ?", (user_id,))
         await db.execute("DELETE FROM cards WHERE owner_id = ?", (user_id,))
         await db.execute("UPDATE users SET marriage_id = 0 WHERE marriage_id = ?", (user_id,))
         await db.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
@@ -209,11 +373,6 @@ async def get_card(card_id: int) -> Optional[Dict]:
         async with db.execute("SELECT * FROM cards WHERE id = ?", (card_id,)) as cur:
             row = await cur.fetchone()
             return dict(row) if row else None
-
-async def transfer_card(card_id: int, new_owner_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE cards SET owner_id = ? WHERE id = ?", (new_owner_id, card_id))
-        await db.commit()
 
 async def get_top_players(limit: int = 10) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
@@ -322,6 +481,13 @@ CARD_POOL = [
     ("Light", "Death Note", "legendary", 7500),
 ]
 
+# Separate from CARD_POOL so chests, the shop tiers and /givecard never hand them out.
+SECRET_CARDS = [
+    ("Monkey D. Luffy (Gear 5)", "One Piece", "secret", 50000),
+    ("Sosuke Aizen (Thousand-Year Blood War)", "Bleach", "secret", 50000),
+    ("Sosuke Aizen (Hogyoku)", "Bleach", "secret", 50000),
+]
+
 def roll_rarity() -> str:
     r = random.randint(1, 100)
     acc = 0
@@ -332,12 +498,20 @@ def roll_rarity() -> str:
     return "common"
 
 def get_random_card(force_rarity: str = None):
-    if force_rarity:
-        pool = [c for c in CARD_POOL if c[2] == force_rarity] or CARD_POOL
-    else:
-        rarity = roll_rarity()
-        pool = [c for c in CARD_POOL if c[2] == rarity] or CARD_POOL
+    rarity = force_rarity or roll_rarity()
+    pool = [c for c in CARD_POOL if c[2] == rarity] or CARD_POOL
     return random.choice(pool)
+
+def roll_spin_card(premium: bool):
+    """A /random drop: the only roll that can produce a SECRET card."""
+    if random.randrange(SECRET_ODDS) == 0:
+        return random.choice(SECRET_CARDS)
+    if premium and random.random() < PREMIUM_BOOST:
+        return get_random_card(force_rarity=random.choice(["epic", "legendary"]))
+    return get_random_card()
+
+def with_premium_bonus(coins: int, premium: bool) -> int:
+    return coins * 3 // 2 if premium else coins
 
 # ====================== KEYBOARDS ======================
 def rarity_name(rarity: str) -> str:
@@ -351,12 +525,15 @@ def language_kb():
     )
     return kb
 
-def shop_kb():
+def shop_kb(secret_name: str = None):
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(InlineKeyboardButton(t("shop_common"), callback_data="buy_common"))
     kb.add(InlineKeyboardButton(t("shop_rare"), callback_data="buy_rare"))
     kb.add(InlineKeyboardButton(t("shop_epic"), callback_data="buy_epic"))
     kb.add(InlineKeyboardButton(t("shop_chest"), callback_data="buy_chest3"))
+    for index, card in enumerate(SECRET_CARDS):
+        if card[0] == secret_name:
+            kb.add(InlineKeyboardButton(f"🌌 {secret_name} — {SECRET_SHOP_PRICE:,}🪙", callback_data=f"secret:{index}"))
     return kb
 
 def market_main_kb():
@@ -399,6 +576,23 @@ async def set_chat_commands(chat_id: int, lang: str):
         await bot.set_my_commands(bot_commands(lang), scope=BotCommandScopeChat(chat_id))
     except TelegramAPIError:
         logging.exception("Could not set the command menu for chat %s", chat_id)
+
+def premium_status(until: Optional[int]) -> str:
+    if until is None:
+        return "❌"
+    date = datetime.fromtimestamp(until, timezone.utc).strftime("%Y-%m-%d %H:%M")
+    return t("premium_active", date=date)
+
+async def premium_menu(user_id: int):
+    until = await check_premium(user_id)
+    user = await get_user(user_id)
+    kb = InlineKeyboardMarkup(row_width=1)
+    for days, price in PREMIUM_PRICES.items():
+        kb.add(InlineKeyboardButton(
+            t("premium_buy_btn", days=days, price=f"{price:,}"),
+            callback_data=f"premium:{days}:{until or 0}"
+        ))
+    return t("premium", coins=user["coins"], status=premium_status(until)), kb
 
 class LanguageMiddleware(BaseMiddleware):
     async def on_pre_process_message(self, message: types.Message, data: dict):
@@ -468,16 +662,23 @@ async def cmd_random(message: types.Message):
     if not await get_user(message.from_user.id):
         await create_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
-    name, universe, rarity, power = get_random_card()
-    card_id, wait = await spin_card(message.from_user.id, name, universe, rarity, power)
-    if card_id is None:
+    premium = await check_premium(message.from_user.id) is not None
+    card = roll_spin_card(premium)
+    name, universe, rarity, power = card
+    coins = with_premium_bonus(DROP_COINS[rarity], premium)
+    cooldown = PREMIUM_SPIN_COOLDOWN if premium else SPIN_COOLDOWN
+    card_id, wait = await spin_card(message.from_user.id, card, cooldown, coins)
+    if wait:
         await message.answer(t("spin_wait", time=format_hms(wait)))
+        return
+    if card_id is None:
+        await message.answer(t("secret_duplicate", name=name, coins=coins))
         return
     emoji = RARITIES[rarity]["emoji"]
     await message.answer(t(
         "card_found", emoji=emoji, name=name, universe=universe,
         rarity=rarity_name(rarity).upper(), power=power, id=card_id
-    ))
+    ) + t("coins_earned", coins=coins))
 
 @dp.message_handler(lambda m: m.text and not m.text.startswith("/") and "paimon" in m.text.lower())
 async def paimon_card(message: types.Message):
@@ -489,7 +690,9 @@ async def paimon_card(message: types.Message):
     else:
         name, universe, rarity, power = "Paimon", "Genshin Impact", "mythic", 9500
 
-    card_id, wait = await spin_card(message.from_user.id, name, universe, rarity, power)
+    premium = await check_premium(message.from_user.id) is not None
+    cooldown = PREMIUM_SPIN_COOLDOWN if premium else SPIN_COOLDOWN
+    card_id, wait = await spin_card(message.from_user.id, (name, universe, rarity, power), cooldown, 0)
     if card_id is None:
         await message.answer(t("spin_wait", time=format_hms(wait)))
         return
@@ -534,14 +737,15 @@ async def cmd_bonus(message: types.Message):
         await message.answer(t("bonus_wait", h=h, m=m))
         return
 
+    bonus = with_premium_bonus(DAILY_BONUS, await check_premium(message.from_user.id) is not None)
     await update_user(message.from_user.id, last_daily=now)
-    await add_coins(message.from_user.id, DAILY_BONUS)
+    await add_coins(message.from_user.id, bonus)
 
     name, universe, rarity, power = get_random_card()
     await add_card(message.from_user.id, name, universe, rarity, power)
     emoji = RARITIES[rarity]["emoji"]
 
-    await message.answer(t("bonus", coins=DAILY_BONUS, emoji=emoji, name=name, rarity=rarity_name(rarity)))
+    await message.answer(t("bonus", coins=bonus, emoji=emoji, name=name, rarity=rarity_name(rarity)))
 
 @dp.message_handler(commands=["quests"])
 async def cmd_quests(message: types.Message):
@@ -557,7 +761,7 @@ async def cmd_profile(message: types.Message):
 
     cards = await get_user_cards(message.from_user.id)
     total_power = sum(c["power"] for c in cards)
-    premium = "✅" if user["premium"] and user["premium_until"] > time.time() else "❌"
+    premium = premium_status(await check_premium(message.from_user.id))
 
     text = t(
         "profile", nickname=user["nickname"], coins=user["coins"], cards=len(cards),
@@ -601,7 +805,23 @@ async def cmd_top(message: types.Message):
 # ---------- ECONOMY ----------
 @dp.message_handler(commands=["shop"])
 async def cmd_shop(message: types.Message):
-    await message.answer(t("shop"), reply_markup=shop_kb())
+    await create_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
+    offer = await shop_offer(message.from_user.id)
+    text = t("shop")
+    if offer:
+        text += t("shop_secret", name=offer, price=f"{SECRET_SHOP_PRICE:,}")
+    await message.answer(text, reply_markup=shop_kb(offer))
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("secret:"))
+async def shop_buy_secret(callback: types.CallbackQuery):
+    card = SECRET_CARDS[int(callback.data.split(":")[1])]
+    result = await buy_secret(callback.from_user.id, card)
+    if result != "ok":
+        key = {"gone": "offer_gone", "poor": "not_enough_coins_alert", "owned": "secret_owned"}[result]
+        await callback.answer(t(key), show_alert=True)
+        return
+    await callback.message.answer(t("secret_bought", name=card[0]))
+    await callback.answer()
 
 @dp.callback_query_handler(lambda c: c.data and c.data.startswith("buy_"))
 async def shop_buy(callback: types.CallbackQuery):
@@ -652,14 +872,33 @@ async def cmd_promo(message: types.Message):
     await add_coins(message.from_user.id, promo["coins"])
     text = t("promo_ok", coins=promo["coins"])
     if promo["premium_days"] > 0:
-        until = int(time.time()) + promo["premium_days"] * 86400
-        await update_user(message.from_user.id, premium=1, premium_until=until)
+        await extend_premium(message.from_user.id, promo["premium_days"])
         text += t("promo_premium", days=promo["premium_days"])
     await message.answer(text)
 
 @dp.message_handler(commands=["premium"])
 async def cmd_premium(message: types.Message):
-    await message.answer(t("premium"))
+    await create_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
+    text, kb = await premium_menu(message.from_user.id)
+    await message.answer(text, reply_markup=kb)
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("premium:"))
+async def buy_premium(callback: types.CallbackQuery):
+    _, days, seen_until = callback.data.split(":")
+    days = int(days)
+    if days not in PREMIUM_PRICES:
+        await callback.answer()
+        return
+    result = await purchase_premium(callback.from_user.id, days, int(seen_until))
+    if result != "ok":
+        key = {"poor": "not_enough_coins_alert", "outdated": "premium_outdated"}[result]
+        await callback.answer(t(key), show_alert=True)
+        return
+    until = await check_premium(callback.from_user.id)
+    text, kb = await premium_menu(callback.from_user.id)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.message.answer(t("premium_bought", days=days, status=premium_status(until)))
+    await callback.answer()
 
 @dp.message_handler(commands=["rob"])
 async def cmd_rob(message: types.Message):
@@ -749,15 +988,11 @@ async def market_buy(callback: types.CallbackQuery):
     if item["seller_id"] == callback.from_user.id:
         await callback.answer(t("own_card"), show_alert=True)
         return
-    buyer = await get_user(callback.from_user.id)
-    if not buyer or buyer["coins"] < item["price"]:
-        await callback.answer(t("not_enough_coins_alert"), show_alert=True)
+    result = await buy_listing(market_id, callback.from_user.id)
+    if result != "ok":
+        key = {"gone": "listing_gone", "poor": "not_enough_coins_alert", "owned": "secret_owned"}[result]
+        await callback.answer(t(key), show_alert=True)
         return
-
-    await add_coins(callback.from_user.id, -item["price"])
-    await add_coins(item["seller_id"], item["price"])
-    await transfer_card(item["card_id"], callback.from_user.id)
-    await remove_from_market(market_id)
     await callback.message.edit_text(t("bought_listing", name=item["name"], price=item["price"]))
     await callback.answer(t("purchase_ok"))
 
