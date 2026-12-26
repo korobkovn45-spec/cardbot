@@ -38,7 +38,8 @@ RARITIES = {
     "mythic": {"chance": 2, "emoji": "🔴"},
 }
 
-DB_PATH = "cardbot.db"
+# On Railway the attached volume's path is set automatically; elsewhere use the working directory.
+DB_PATH = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."), "cardbot.db")
 
 # ====================== DATABASE ======================
 async def init_db():
