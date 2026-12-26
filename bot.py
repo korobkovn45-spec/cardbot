@@ -7,22 +7,19 @@ from typing import Optional, List, Dict
 
 import aiosqlite
 from dotenv import load_dotenv
-from aiogram import Bot, Dispatcher, Router, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram import Bot, Dispatcher, types
+from aiogram.contrib.fsm_storage.memory import MemoryStorage
 from aiogram.types import (
-    Message, CallbackQuery,
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton
 )
+from aiogram.utils import executor
 
 load_dotenv()
 
-# ====================== CONFIG ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN not found in .env")
+    raise ValueError("BOT_TOKEN not found")
 
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
@@ -34,11 +31,11 @@ LOTTERY_TICKET = 100
 ROB_COOLDOWN = 3600
 
 RARITIES = {
-    "common": {"chance": 55, "emoji": "⚪", "price": 50},
-    "rare": {"chance": 25, "emoji": "🔵", "price": 150},
-    "epic": {"chance": 12, "emoji": "🟣", "price": 400},
-    "legendary": {"chance": 6, "emoji": "🟡", "price": 1200},
-    "mythic": {"chance": 2, "emoji": "🔴", "price": 5000},
+    "common": {"chance": 55, "emoji": "⚪"},
+    "rare": {"chance": 25, "emoji": "🔵"},
+    "epic": {"chance": 12, "emoji": "🟣"},
+    "legendary": {"chance": 6, "emoji": "🟡"},
+    "mythic": {"chance": 2, "emoji": "🔴"},
 }
 
 DB_PATH = "cardbot.db"
@@ -57,7 +54,6 @@ async def init_db():
                 marriage_id INTEGER DEFAULT 0,
                 last_daily INTEGER DEFAULT 0,
                 last_rob INTEGER DEFAULT 0,
-                last_chest INTEGER DEFAULT 0,
                 wins INTEGER DEFAULT 0,
                 losses INTEGER DEFAULT 0,
                 created_at INTEGER
@@ -186,7 +182,7 @@ async def add_to_market(seller_id: int, card_id: int, price: int) -> int:
         await db.commit()
         return cur.lastrowid
 
-async def get_market_listings(limit: int = 20) -> List[Dict]:
+async def get_market_listings(limit: int = 15) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("""
@@ -221,16 +217,6 @@ async def is_card_on_market(card_id: int) -> bool:
         async with db.execute("SELECT 1 FROM market WHERE card_id = ?", (card_id,)) as cur:
             return await cur.fetchone() is not None
 
-async def get_user_count() -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT COUNT(*) FROM users") as cur:
-            return (await cur.fetchone())[0]
-
-async def get_cards_count() -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT COUNT(*) FROM cards") as cur:
-            return (await cur.fetchone())[0]
-
 # ====================== CARDS ======================
 CARD_POOL = [
     ("Paimon", "Genshin Impact", "mythic", 9500),
@@ -239,68 +225,31 @@ CARD_POOL = [
     ("Raiden", "Genshin Impact", "mythic", 9600),
     ("Hu Tao", "Genshin Impact", "legendary", 8400),
     ("Ganyu", "Genshin Impact", "legendary", 8200),
-    ("Keqing", "Genshin Impact", "epic", 6500),
-    ("Diluc", "Genshin Impact", "epic", 6300),
-    ("Venti", "Genshin Impact", "legendary", 8100),
-    ("Xiao", "Genshin Impact", "legendary", 8300),
     ("Naruto", "Naruto", "legendary", 8200),
     ("Sasuke", "Naruto", "epic", 6100),
     ("Itachi", "Naruto", "epic", 6500),
     ("Madara", "Naruto", "mythic", 9800),
-    ("Kakashi", "Naruto", "epic", 5900),
-    ("Hinata", "Naruto", "rare", 3000),
-    ("Sakura", "Naruto", "common", 1100),
-    ("Jiraiya", "Naruto", "legendary", 7900),
-    ("Obito", "Naruto", "legendary", 8000),
     ("Goku", "Dragon Ball", "mythic", 9800),
     ("Vegeta", "Dragon Ball", "legendary", 8000),
-    ("Gohan", "Dragon Ball", "epic", 6200),
-    ("Frieza", "Dragon Ball", "legendary", 8500),
-    ("Cell", "Dragon Ball", "epic", 6400),
-    ("Buu", "Dragon Ball", "legendary", 8700),
     ("Luffy", "One Piece", "legendary", 7900),
     ("Zoro", "One Piece", "epic", 5800),
-    ("Sanji", "One Piece", "epic", 5600),
-    ("Shanks", "One Piece", "mythic", 9400),
-    ("Akainu", "One Piece", "legendary", 8600),
-    ("Chopper", "One Piece", "rare", 2800),
-    ("Nami", "One Piece", "rare", 3100),
     ("Eren", "Attack on Titan", "legendary", 7700),
-    ("Mikasa", "Attack on Titan", "epic", 6000),
     ("Levi", "Attack on Titan", "legendary", 8500),
-    ("Armin", "Attack on Titan", "epic", 5500),
-    ("Erwin", "Attack on Titan", "epic", 5800),
     ("Tanjiro", "Demon Slayer", "epic", 5600),
     ("Nezuko", "Demon Slayer", "rare", 3200),
-    ("Zenitsu", "Demon Slayer", "rare", 2900),
-    ("Inosuke", "Demon Slayer", "rare", 3000),
-    ("Giyu", "Demon Slayer", "epic", 6100),
-    ("Rengoku", "Demon Slayer", "legendary", 7800),
     ("Ainz", "Overlord", "mythic", 9200),
     ("Albedo", "Overlord", "legendary", 8100),
-    ("Shalltear", "Overlord", "epic", 6000),
     ("Kirito", "SAO", "epic", 5900),
     ("Asuna", "SAO", "rare", 3100),
-    ("Edward", "Fullmetal Alchemist", "legendary", 7600),
-    ("Alucard", "Hellsing", "mythic", 9400),
     ("Saber", "Fate", "legendary", 8300),
-    ("Rin", "Fate", "epic", 5700),
-    ("Gilgamesh", "Fate", "mythic", 9600),
     ("Rem", "Re:Zero", "epic", 6200),
     ("Emilia", "Re:Zero", "rare", 3400),
-    ("Ram", "Re:Zero", "rare", 3300),
     ("Megumin", "Konosuba", "rare", 2900),
-    ("Aqua", "Konosuba", "common", 1200),
-    ("Kazuma", "Konosuba", "rare", 2700),
-    ("Zero Two", "Darling in the Franxx", "epic", 6100),
-    ("Ichigo", "Bleach", "legendary", 8000),
-    ("Aizen", "Bleach", "mythic", 9300),
-    ("Light", "Death Note", "legendary", 7500),
-    ("L", "Death Note", "epic", 6400),
-    ("Megumi", "Jujutsu Kaisen", "epic", 5800),
     ("Gojo", "Jujutsu Kaisen", "mythic", 9900),
     ("Sukuna", "Jujutsu Kaisen", "mythic", 9850),
     ("Yuji", "Jujutsu Kaisen", "epic", 5700),
+    ("Ichigo", "Bleach", "legendary", 8000),
+    ("Light", "Death Note", "legendary", 7500),
 ]
 
 def roll_rarity() -> str:
@@ -314,9 +263,7 @@ def roll_rarity() -> str:
 
 def get_random_card(force_rarity: str = None):
     if force_rarity:
-        pool = [c for c in CARD_POOL if c[2] == force_rarity]
-        if not pool:
-            pool = CARD_POOL
+        pool = [c for c in CARD_POOL if c[2] == force_rarity] or CARD_POOL
     else:
         rarity = roll_rarity()
         pool = [c for c in CARD_POOL if c[2] == rarity] or CARD_POOL
@@ -324,68 +271,40 @@ def get_random_card(force_rarity: str = None):
 
 # ====================== KEYBOARDS ======================
 def main_menu():
-    kb = [
-        [KeyboardButton(text="🎴 Random"), KeyboardButton(text="🎁 Bonus"), KeyboardButton(text="📦 Chest")],
-        [KeyboardButton(text="👤 Profile"), KeyboardButton(text="🏆 Top"), KeyboardButton(text="🛒 Shop")],
-        [KeyboardButton(text="🎲 Dice"), KeyboardButton(text="📜 Quests"), KeyboardButton(text="💎 Premium")],
-        [KeyboardButton(text="💍 Marriage"), KeyboardButton(text="🏪 Market"), KeyboardButton(text="⚙️ Settings")],
-    ]
-    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+    kb = ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row(KeyboardButton("🎴 Random"), KeyboardButton("🎁 Bonus"), KeyboardButton("📦 Chest"))
+    kb.row(KeyboardButton("👤 Profile"), KeyboardButton("🏆 Top"), KeyboardButton("🛒 Shop"))
+    kb.row(KeyboardButton("🎲 Dice"), KeyboardButton("📜 Quests"), KeyboardButton("💎 Premium"))
+    kb.row(KeyboardButton("💍 Marriage"), KeyboardButton("🏪 Market"), KeyboardButton("⚙️ Settings"))
+    return kb
 
 def shop_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎴 Common — 200🪙", callback_data="buy_common")],
-        [InlineKeyboardButton(text="🔵 Rare — 500🪙", callback_data="buy_rare")],
-        [InlineKeyboardButton(text="🟣 Epic — 1200🪙", callback_data="buy_epic")],
-        [InlineKeyboardButton(text="📦 Chest x3 — 800🪙", callback_data="buy_chest3")],
-    ])
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("🎴 Common — 200🪙", callback_data="buy_common"))
+    kb.add(InlineKeyboardButton("🔵 Rare — 500🪙", callback_data="buy_rare"))
+    kb.add(InlineKeyboardButton("🟣 Epic — 1200🪙", callback_data="buy_epic"))
+    kb.add(InlineKeyboardButton("📦 Chest x3 — 800🪙", callback_data="buy_chest3"))
+    return kb
 
 def market_main_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 View Listings", callback_data="market_list")],
-        [InlineKeyboardButton(text="💰 Sell Card", callback_data="market_sell")],
-        [InlineKeyboardButton(text="📦 My Listings", callback_data="market_my")],
-    ])
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("📋 View Listings", callback_data="market_list"))
+    kb.add(InlineKeyboardButton("💰 Sell Card", callback_data="market_sell"))
+    kb.add(InlineKeyboardButton("📦 My Listings", callback_data="market_my"))
+    return kb
 
-def market_list_kb(listings: list):
-    buttons = []
-    for item in listings[:10]:
-        buttons.append([
-            InlineKeyboardButton(
-                text=f"{item['name']} ({item['rarity']}) — {item['price']}🪙",
-                callback_data=f"market_view:{item['market_id']}"
-            )
-        ])
-    buttons.append([InlineKeyboardButton(text="🔄 Refresh", callback_data="market_list")])
-    buttons.append([InlineKeyboardButton(text="◀️ Back", callback_data="market_back")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-def market_item_kb(market_id: int, is_owner: bool = False):
-    buttons = []
-    if is_owner:
-        buttons.append([InlineKeyboardButton(text="❌ Remove Listing", callback_data=f"market_remove:{market_id}")])
-    else:
-        buttons.append([InlineKeyboardButton(text="🛒 Buy", callback_data=f"market_buy:{market_id}")])
-    buttons.append([InlineKeyboardButton(text="◀️ Back to List", callback_data="market_list")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-def confirm_duel(bet: int, challenger_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="✅ Accept", callback_data=f"duel_accept:{challenger_id}:{bet}"),
-            InlineKeyboardButton(text="❌ Decline", callback_data=f"duel_decline:{challenger_id}"),
-        ]
-    ])
-
-# ====================== ROUTER & HANDLERS ======================
-router = Router()
+# ====================== BOT ======================
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN, parse_mode="HTML")
+storage = MemoryStorage()
+dp = Dispatcher(bot, storage=storage)
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
 # ---------- START ----------
-@router.message(CommandStart())
-async def cmd_start(message: Message):
+@dp.message_handler(commands=["start"])
+async def cmd_start(message: types.Message):
     user = message.from_user
     await create_user(user.id, user.username, user.full_name)
     text = (
@@ -393,7 +312,7 @@ async def cmd_start(message: Message):
         "🎴 <b>Anime Universe Card Bot</b>\n"
         "Collect cards, compete, trade and fight!\n\n"
         "Main commands:\n"
-        "/Random — search for cards\n"
+        "/random — search for cards\n"
         "/top — top players\n"
         "/profile — your profile\n"
         "/shop — shop\n"
@@ -404,22 +323,21 @@ async def cmd_start(message: Message):
     )
     await message.answer(text, reply_markup=main_menu())
 
-@router.message(Command("help"))
-async def cmd_help(message: Message):
+@dp.message_handler(commands=["help"])
+async def cmd_help(message: types.Message):
     await message.answer(
         "📖 <b>Command List</b>\n\n"
-        "🎴 Cards: /Random, /chest, /bonus, /quests\n"
+        "🎴 Cards: /random, /chest, /bonus, /quests\n"
         "👤 Profile: /profile, /name, /settings, /top\n"
         "💰 Economy: /shop, /market, /promo, /premium, /rob, /sell\n"
-        "🎲 Games: /diceplay, /duel, /lottery\n"
-        "🎉 Fun: /roleplay, /marriage, /quote, /sticker\n"
-        "Type «paimon card» for a special card!"
+        "🎲 Games: /dice, /duel, /lottery\n"
+        "🎉 Fun: /rp, /marriage, /quote, /sticker"
     )
 
 # ---------- CARDS ----------
-@router.message(Command("Random", "random", "card"))
-@router.message(F.text.lower().in_({"random", "card", "🎴 random"}))
-async def cmd_random(message: Message):
+@dp.message_handler(commands=["random", "card"])
+@dp.message_handler(lambda m: m.text and m.text.lower() in ["random", "🎴 random", "card"])
+async def cmd_random(message: types.Message):
     if not await get_user(message.from_user.id):
         await create_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
@@ -435,8 +353,8 @@ async def cmd_random(message: Message):
         f"🆔 ID: #{card_id}"
     )
 
-@router.message(F.text.lower().regexp(r"(card\s*)?paimon|paimon\s*card"))
-async def paimon_card(message: Message):
+@dp.message_handler(lambda m: m.text and ("paimon" in m.text.lower()))
+async def paimon_card(message: types.Message):
     if not await get_user(message.from_user.id):
         await create_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
@@ -457,9 +375,9 @@ async def paimon_card(message: Message):
         f"«Hey, Traveler! Give me some food!»"
     )
 
-@router.message(Command("chest"))
-@router.message(F.text.in_({"📦 Chest", "📦 chest"}))
-async def cmd_chest(message: Message):
+@dp.message_handler(commands=["chest"])
+@dp.message_handler(lambda m: m.text in ["📦 Chest", "📦 chest"])
+async def cmd_chest(message: types.Message):
     user = await get_user(message.from_user.id)
     if not user:
         await create_user(message.from_user.id, message.from_user.username)
@@ -479,9 +397,9 @@ async def cmd_chest(message: Message):
 
     await message.answer("📦 <b>Chest opened!</b>\n\n" + "\n".join(cards))
 
-@router.message(Command("bonus"))
-@router.message(F.text.in_({"🎁 Bonus", "🎁 bonus"}))
-async def cmd_bonus(message: Message):
+@dp.message_handler(commands=["bonus"])
+@dp.message_handler(lambda m: m.text in ["🎁 Bonus", "🎁 bonus"])
+async def cmd_bonus(message: types.Message):
     user = await get_user(message.from_user.id)
     if not user:
         await create_user(message.from_user.id, message.from_user.username)
@@ -506,21 +424,20 @@ async def cmd_bonus(message: Message):
         f"{emoji} Card: <b>{name}</b> ({rarity})"
     )
 
-@router.message(Command("quests"))
-@router.message(F.text.in_({"📜 Quests", "📜 quests"}))
-async def cmd_quests(message: Message):
+@dp.message_handler(commands=["quests"])
+@dp.message_handler(lambda m: m.text in ["📜 Quests", "📜 quests"])
+async def cmd_quests(message: types.Message):
     await message.answer(
         "📜 <b>Daily Quests</b>\n\n"
         "1. Open 1 chest → +200🪙\n"
-        "2. Get 3 cards via /Random → +250🪙\n"
-        "3. Play dice 2 times → +150🪙\n\n"
-        "Complete actions — rewards are given automatically."
+        "2. Get 3 cards via /random → +250🪙\n"
+        "3. Play dice 2 times → +150🪙"
     )
 
 # ---------- PROFILE ----------
-@router.message(Command("profile", "me"))
-@router.message(F.text.in_({"👤 Profile", "👤 profile"}))
-async def cmd_profile(message: Message):
+@dp.message_handler(commands=["profile", "me"])
+@dp.message_handler(lambda m: m.text in ["👤 Profile", "👤 profile"])
+async def cmd_profile(message: types.Message):
     user = await get_user(message.from_user.id)
     if not user:
         await create_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
@@ -547,8 +464,8 @@ async def cmd_profile(message: Message):
 
     await message.answer(text)
 
-@router.message(Command("name"))
-async def cmd_name(message: Message):
+@dp.message_handler(commands=["name"])
+async def cmd_name(message: types.Message):
     args = message.text.split(maxsplit=1)
     if len(args) < 2:
         await message.answer("Usage: /name NewNickname")
@@ -557,18 +474,14 @@ async def cmd_name(message: Message):
     await update_user(message.from_user.id, nickname=new_name)
     await message.answer(f"✅ Nickname changed to: <b>{new_name}</b>")
 
-@router.message(Command("settings"))
-@router.message(F.text.in_({"⚙️ Settings", "⚙️ settings"}))
-async def cmd_settings(message: Message):
-    await message.answer(
-        "⚙️ <b>Settings</b>\n\n"
-        "/name [nickname] — change nickname\n"
-        "/profile — view profile"
-    )
+@dp.message_handler(commands=["settings"])
+@dp.message_handler(lambda m: m.text in ["⚙️ Settings", "⚙️ settings"])
+async def cmd_settings(message: types.Message):
+    await message.answer("⚙️ <b>Settings</b>\n\n/name [nickname] — change nickname\n/profile — view profile")
 
-@router.message(Command("top"))
-@router.message(F.text.in_({"🏆 Top", "🏆 top"}))
-async def cmd_top(message: Message):
+@dp.message_handler(commands=["top"])
+@dp.message_handler(lambda m: m.text in ["🏆 Top", "🏆 top"])
+async def cmd_top(message: types.Message):
     top = await get_top_players(10)
     if not top:
         await message.answer("Top is empty.")
@@ -580,14 +493,14 @@ async def cmd_top(message: Message):
         text += f"{medal} <b>{p['nickname']}</b> — {p['coins']}🪙 (wins: {p['wins']})\n"
     await message.answer(text)
 
-# ---------- ECONOMY & MARKET ----------
-@router.message(Command("shop"))
-@router.message(F.text.in_({"🛒 Shop", "🛒 shop"}))
-async def cmd_shop(message: Message):
+# ---------- ECONOMY ----------
+@dp.message_handler(commands=["shop"])
+@dp.message_handler(lambda m: m.text in ["🛒 Shop", "🛒 shop"])
+async def cmd_shop(message: types.Message):
     await message.answer("🛒 <b>Game Shop</b>\nChoose an item:", reply_markup=shop_kb())
 
-@router.callback_query(F.data.startswith("buy_"))
-async def shop_buy(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("buy_"))
+async def shop_buy(callback: types.CallbackQuery):
     user = await get_user(callback.from_user.id)
     if not user:
         await create_user(callback.from_user.id, callback.from_user.username)
@@ -622,8 +535,8 @@ async def shop_buy(callback: CallbackQuery):
         await callback.message.answer(f"✅ Purchased: {emoji} <b>{name}</b> ({rarity}) — power {power}")
     await callback.answer()
 
-@router.message(Command("promo"))
-async def cmd_promo(message: Message):
+@dp.message_handler(commands=["promo"])
+async def cmd_promo(message: types.Message):
     args = message.text.split(maxsplit=1)
     if len(args) < 2:
         await message.answer("Usage: /promo CODE")
@@ -640,19 +553,13 @@ async def cmd_promo(message: Message):
         text += f"\n💎 Premium for {promo['premium_days']} days!"
     await message.answer(text)
 
-@router.message(Command("premium"))
-@router.message(F.text.in_({"💎 Premium", "💎 premium"}))
-async def cmd_premium(message: Message):
-    await message.answer(
-        "💎 <b>Premium</b>\n\n"
-        "• +50% rewards\n"
-        "• Unique cards\n"
-        "• Reduced cooldowns\n\n"
-        "Buy via /promo or from admin."
-    )
+@dp.message_handler(commands=["premium"])
+@dp.message_handler(lambda m: m.text in ["💎 Premium", "💎 premium"])
+async def cmd_premium(message: types.Message):
+    await message.answer("💎 <b>Premium</b>\n\n• +50% rewards\n• Unique cards\n• Reduced cooldowns\n\nBuy via /promo or from admin.")
 
-@router.message(Command("rob"))
-async def cmd_rob(message: Message):
+@dp.message_handler(commands=["rob"])
+async def cmd_rob(message: types.Message):
     user = await get_user(message.from_user.id)
     if not user:
         await create_user(message.from_user.id, message.from_user.username)
@@ -677,39 +584,42 @@ async def cmd_rob(message: Message):
     await update_user(message.from_user.id, last_rob=now)
     await message.answer(f"🔫 You robbed <b>{victim['nickname']}</b> and took <b>{stolen}</b>🪙!")
 
-@router.message(Command("market"))
-@router.message(F.text.in_({"🏪 Market", "🏪 market"}))
-async def cmd_market(message: Message):
-    await message.answer(
-        "🏪 <b>Marketplace</b>\n\nPlayers sell and buy cards here.",
-        reply_markup=market_main_kb()
-    )
+@dp.message_handler(commands=["market"])
+@dp.message_handler(lambda m: m.text in ["🏪 Market", "🏪 market"])
+async def cmd_market(message: types.Message):
+    await message.answer("🏪 <b>Marketplace</b>\n\nPlayers sell and buy cards here.", reply_markup=market_main_kb())
 
-@router.callback_query(F.data == "market_back")
-async def market_back(callback: CallbackQuery):
-    await callback.message.edit_text("🏪 <b>Marketplace</b>\n\nChoose an action:", reply_markup=market_main_kb())
-    await callback.answer()
-
-@router.callback_query(F.data == "market_list")
-async def market_list(callback: CallbackQuery):
-    listings = await get_market_listings(15)
+@dp.callback_query_handler(lambda c: c.data == "market_list")
+async def market_list(callback: types.CallbackQuery):
+    listings = await get_market_listings(12)
     if not listings:
         await callback.message.edit_text("🏪 Marketplace is empty.", reply_markup=market_main_kb())
         await callback.answer()
         return
     text = "📋 <b>Current Listings</b>\n\n"
-    for item in listings[:10]:
+    kb = InlineKeyboardMarkup(row_width=1)
+    for item in listings[:8]:
         emoji = RARITIES.get(item["rarity"], {}).get("emoji", "⚪")
         text += f"{emoji} <b>{item['name']}</b> ({item['rarity']}) — <b>{item['price']}</b>🪙\n"
-    await callback.message.edit_text(text, reply_markup=market_list_kb(listings))
+        kb.add(InlineKeyboardButton(
+            f"{item['name']} — {item['price']}🪙",
+            callback_data=f"market_view:{item['market_id']}"
+        ))
+    kb.add(InlineKeyboardButton("◀️ Back", callback_data="market_back"))
+    await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer()
 
-@router.callback_query(F.data.startswith("market_view:"))
-async def market_view(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data == "market_back")
+async def market_back(callback: types.CallbackQuery):
+    await callback.message.edit_text("🏪 <b>Marketplace</b>\n\nChoose an action:", reply_markup=market_main_kb())
+    await callback.answer()
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("market_view:"))
+async def market_view(callback: types.CallbackQuery):
     market_id = int(callback.data.split(":")[1])
     item = await get_market_item(market_id)
     if not item:
-        await callback.answer("Listing already sold or removed", show_alert=True)
+        await callback.answer("Listing no longer available", show_alert=True)
         return
     emoji = RARITIES.get(item["rarity"], {}).get("emoji", "⚪")
     is_owner = item["seller_id"] == callback.from_user.id
@@ -721,11 +631,17 @@ async def market_view(callback: CallbackQuery):
         f"💰 Price: <b>{item['price']}</b>🪙\n"
         f"🆔 Card #{item['card_id']}"
     )
-    await callback.message.edit_text(text, reply_markup=market_item_kb(market_id, is_owner))
+    kb = InlineKeyboardMarkup()
+    if is_owner:
+        kb.add(InlineKeyboardButton("❌ Remove Listing", callback_data=f"market_remove:{market_id}"))
+    else:
+        kb.add(InlineKeyboardButton("🛒 Buy", callback_data=f"market_buy:{market_id}"))
+    kb.add(InlineKeyboardButton("◀️ Back", callback_data="market_list"))
+    await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer()
 
-@router.callback_query(F.data.startswith("market_buy:"))
-async def market_buy(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("market_buy:"))
+async def market_buy(callback: types.CallbackQuery):
     market_id = int(callback.data.split(":")[1])
     item = await get_market_item(market_id)
     if not item:
@@ -746,8 +662,8 @@ async def market_buy(callback: CallbackQuery):
     await callback.message.edit_text(f"✅ You bought <b>{item['name']}</b> for {item['price']}🪙!")
     await callback.answer("Purchase successful!")
 
-@router.callback_query(F.data.startswith("market_remove:"))
-async def market_remove(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("market_remove:"))
+async def market_remove(callback: types.CallbackQuery):
     market_id = int(callback.data.split(":")[1])
     item = await get_market_item(market_id)
     if not item or item["seller_id"] != callback.from_user.id:
@@ -757,29 +673,29 @@ async def market_remove(callback: CallbackQuery):
     await callback.message.edit_text("❌ Listing removed.")
     await callback.answer()
 
-@router.callback_query(F.data == "market_sell")
-async def market_sell_start(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data == "market_sell")
+async def market_sell_start(callback: types.CallbackQuery):
     cards = await get_user_cards(callback.from_user.id)
-    available = [c for c in cards if not await is_card_on_market(c["id"])]
+    available = []
+    for c in cards:
+        if not await is_card_on_market(c["id"]):
+            available.append(c)
     if not available:
         await callback.answer("You have no free cards to sell", show_alert=True)
         return
-    buttons = []
+    kb = InlineKeyboardMarkup(row_width=1)
     for c in available[:8]:
         emoji = RARITIES.get(c["rarity"], {}).get("emoji", "⚪")
-        buttons.append([InlineKeyboardButton(
-            text=f"{emoji} {c['name']} (#{c['id']})",
+        kb.add(InlineKeyboardButton(
+            f"{emoji} {c['name']} (#{c['id']})",
             callback_data=f"market_sellcard:{c['id']}"
-        )])
-    buttons.append([InlineKeyboardButton(text="◀️ Back", callback_data="market_back")])
-    await callback.message.edit_text(
-        "Choose a card to sell:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-    )
+        ))
+    kb.add(InlineKeyboardButton("◀️ Back", callback_data="market_back"))
+    await callback.message.edit_text("Choose a card to sell:", reply_markup=kb)
     await callback.answer()
 
-@router.callback_query(F.data.startswith("market_sellcard:"))
-async def market_sellcard(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("market_sellcard:"))
+async def market_sellcard(callback: types.CallbackQuery):
     card_id = int(callback.data.split(":")[1])
     card = await get_card(card_id)
     if not card or card["owner_id"] != callback.from_user.id:
@@ -795,8 +711,8 @@ async def market_sellcard(callback: CallbackQuery):
     )
     await callback.answer()
 
-@router.message(Command("sell"))
-async def cmd_sell(message: Message):
+@dp.message_handler(commands=["sell"])
+async def cmd_sell(message: types.Message):
     args = message.text.split()
     if len(args) < 3:
         await message.answer("Usage: /sell <card_id> <price>\nExample: /sell 15 500")
@@ -823,30 +739,30 @@ async def cmd_sell(message: Message):
         f"✅ Card listed!\n{emoji} <b>{card['name']}</b> for <b>{price}</b>🪙\nListing #{market_id}"
     )
 
-@router.callback_query(F.data == "market_my")
-async def market_my(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data == "market_my")
+async def market_my(callback: types.CallbackQuery):
     listings = await get_market_listings(50)
     my = [l for l in listings if l["seller_id"] == callback.from_user.id]
     if not my:
         await callback.answer("You have no active listings", show_alert=True)
         return
     text = "📦 <b>Your Listings</b>\n\n"
-    buttons = []
+    kb = InlineKeyboardMarkup(row_width=1)
     for item in my:
         emoji = RARITIES.get(item["rarity"], {}).get("emoji", "⚪")
         text += f"{emoji} {item['name']} — {item['price']}🪙\n"
-        buttons.append([InlineKeyboardButton(
-            text=f"❌ Remove {item['name']}",
+        kb.add(InlineKeyboardButton(
+            f"❌ Remove {item['name']}",
             callback_data=f"market_remove:{item['market_id']}"
-        )])
-    buttons.append([InlineKeyboardButton(text="◀️ Back", callback_data="market_back")])
-    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        ))
+    kb.add(InlineKeyboardButton("◀️ Back", callback_data="market_back"))
+    await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer()
 
 # ---------- GAMES ----------
-@router.message(Command("diceplay", "dice"))
-@router.message(F.text.in_({"🎲 Dice", "🎲 dice"}))
-async def cmd_dice(message: Message):
+@dp.message_handler(commands=["dice", "diceplay"])
+@dp.message_handler(lambda m: m.text in ["🎲 Dice", "🎲 dice"])
+async def cmd_dice(message: types.Message):
     user = await get_user(message.from_user.id)
     if not user:
         await create_user(message.from_user.id, message.from_user.username)
@@ -871,8 +787,8 @@ async def cmd_dice(message: Message):
         result = f"🤝 Draw! {player} = {bot_roll}"
     await message.answer(f"🎲 Dice\nYou: {player} | Bot: {bot_roll}\n{result}")
 
-@router.message(Command("duel"))
-async def cmd_duel(message: Message):
+@dp.message_handler(commands=["duel"])
+async def cmd_duel(message: types.Message):
     if message.chat.type == "private":
         await message.answer("Duels only work in groups!")
         return
@@ -892,13 +808,18 @@ async def cmd_duel(message: Message):
     if not user or user["coins"] < bet:
         await message.answer("Not enough coins")
         return
+    kb = InlineKeyboardMarkup()
+    kb.add(
+        InlineKeyboardButton("✅ Accept", callback_data=f"duel_accept:{message.from_user.id}:{bet}"),
+        InlineKeyboardButton("❌ Decline", callback_data=f"duel_decline:{message.from_user.id}")
+    )
     await message.answer(
         f"⚔️ <b>{message.from_user.full_name}</b> challenges to a duel!\nBet: <b>{bet}</b>🪙",
-        reply_markup=confirm_duel(bet, message.from_user.id)
+        reply_markup=kb
     )
 
-@router.callback_query(F.data.startswith("duel_accept:"))
-async def duel_accept(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("duel_accept:"))
+async def duel_accept(callback: types.CallbackQuery):
     _, challenger_id, bet = callback.data.split(":")
     challenger_id, bet = int(challenger_id), int(bet)
     if callback.from_user.id == challenger_id:
@@ -925,13 +846,13 @@ async def duel_accept(callback: CallbackQuery):
     await callback.message.edit_text(f"⚔️ Duel!\nPlayer 1: {p1}\nPlayer 2: {p2}\n\n{winner}")
     await callback.answer()
 
-@router.callback_query(F.data.startswith("duel_decline:"))
-async def duel_decline(callback: CallbackQuery):
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("duel_decline:"))
+async def duel_decline(callback: types.CallbackQuery):
     await callback.message.edit_text("❌ Duel declined.")
     await callback.answer()
 
-@router.message(Command("lottery"))
-async def cmd_lottery(message: Message):
+@dp.message_handler(commands=["lottery"])
+async def cmd_lottery(message: types.Message):
     user = await get_user(message.from_user.id)
     if not user:
         await create_user(message.from_user.id, message.from_user.username)
@@ -958,26 +879,25 @@ async def cmd_lottery(message: Message):
     await message.answer(f"🎟 Lottery\n{text}")
 
 # ---------- FUN ----------
-@router.message(Command("roleplay", "rp"))
-async def cmd_rp(message: Message):
-    actions = ["hugged", "patted on the head", "gave a high-five", "treated to sweets",
-               "told a joke", "showed card collection"]
+@dp.message_handler(commands=["rp", "roleplay"])
+async def cmd_rp(message: types.Message):
+    actions = ["hugged", "patted on the head", "gave a high-five", "treated to sweets", "told a joke"]
     action = random.choice(actions)
     target = message.reply_to_message.from_user.full_name if message.reply_to_message else "the air"
     await message.answer(f"🎭 {message.from_user.full_name} {action} {target}")
 
-@router.message(Command("marriage"))
-@router.message(F.text.in_({"💍 Marriage", "💍 marriage"}))
-async def cmd_marriage(message: Message):
+@dp.message_handler(commands=["marriage"])
+@dp.message_handler(lambda m: m.text in ["💍 Marriage", "💍 marriage"])
+async def cmd_marriage(message: types.Message):
     user = await get_user(message.from_user.id)
     if not user:
         await create_user(message.from_user.id, message.from_user.username)
         user = await get_user(message.from_user.id)
     if user["marriage_id"]:
-        await message.answer(f"You are already married to ID {user['marriage_id']}. Use /divorce to divorce.")
+        await message.answer(f"You are already married to ID {user['marriage_id']}. Use /divorce.")
         return
     if not message.reply_to_message:
-        await message.answer("Reply to a person's message: /marriage")
+        await message.answer("Reply to a person's message with /marriage")
         return
     partner = message.reply_to_message.from_user
     if partner.id == message.from_user.id:
@@ -987,8 +907,8 @@ async def cmd_marriage(message: Message):
     await update_user(partner.id, marriage_id=message.from_user.id)
     await message.answer(f"💍 <b>{message.from_user.full_name}</b> and <b>{partner.full_name}</b> are now married!")
 
-@router.message(Command("divorce"))
-async def cmd_divorce(message: Message):
+@dp.message_handler(commands=["divorce"])
+async def cmd_divorce(message: types.Message):
     user = await get_user(message.from_user.id)
     if not user or not user["marriage_id"]:
         await message.answer("You are not married.")
@@ -998,8 +918,8 @@ async def cmd_divorce(message: Message):
     await update_user(partner_id, marriage_id=0)
     await message.answer("💔 Marriage dissolved.")
 
-@router.message(Command("quote"))
-async def cmd_quote(message: Message):
+@dp.message_handler(commands=["quote"])
+async def cmd_quote(message: types.Message):
     cards = await get_user_cards(message.from_user.id)
     if not cards:
         await message.answer("You have no cards.")
@@ -1016,8 +936,8 @@ async def cmd_quote(message: Message):
     q = quotes.get(card["name"], f"The power of this card is {card['power']}!")
     await message.answer(f"📜 <b>Quote</b>\n\n«{q}»\n\n— {card['name']} ({card['universe']})")
 
-@router.message(Command("sticker"))
-async def cmd_sticker(message: Message):
+@dp.message_handler(commands=["sticker"])
+async def cmd_sticker(message: types.Message):
     cards = await get_user_cards(message.from_user.id)
     if not cards:
         await message.answer("You need at least one card.")
@@ -1029,8 +949,8 @@ async def cmd_sticker(message: Message):
     )
 
 # ---------- ADMIN ----------
-@router.message(Command("givecoins"))
-async def admin_givecoins(message: Message):
+@dp.message_handler(commands=["givecoins"])
+async def admin_givecoins(message: types.Message):
     if not is_admin(message.from_user.id):
         return
     args = message.text.split()
@@ -1048,8 +968,8 @@ async def admin_givecoins(message: Message):
     await add_coins(target_id, amount)
     await message.answer(f"✅ Gave {amount}🪙 to user {target_id}")
 
-@router.message(Command("givecard"))
-async def admin_givecard(message: Message):
+@dp.message_handler(commands=["givecard"])
+async def admin_givecard(message: types.Message):
     if not is_admin(message.from_user.id):
         return
     args = message.text.split(maxsplit=2)
@@ -1075,8 +995,8 @@ async def admin_givecard(message: Message):
     card_id = await add_card(target_id, name, universe, rarity, power)
     await message.answer(f"✅ Gave <b>{name}</b> (#{card_id}) → {target_id}")
 
-@router.message(Command("addpromo"))
-async def admin_addpromo(message: Message):
+@dp.message_handler(commands=["addpromo"])
+async def admin_addpromo(message: types.Message):
     if not is_admin(message.from_user.id):
         return
     args = message.text.split()
@@ -1094,23 +1014,10 @@ async def admin_addpromo(message: Message):
     await add_promo(code, coins, uses, premium_days)
     await message.answer(f"✅ Promo <b>{code.upper()}</b> created\nCoins: {coins} | Uses: {uses} | Premium: {premium_days}d")
 
-@router.message(Command("stats"))
-async def admin_stats(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-    users = await get_user_count()
-    cards = await get_cards_count()
-    await message.answer(f"📊 <b>Bot Stats</b>\n\n👥 Users: <b>{users}</b>\n🎴 Cards: <b>{cards}</b>")
-
-# ====================== RUN ======================
-async def main():
-    logging.basicConfig(level=logging.INFO)
+# ====================== START ======================
+async def on_startup(dp):
     await init_db()
-    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher()
-    dp.include_router(router)
     print("Bot is running...")
-    await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    executor.start_polling(dp, on_startup=on_startup, skip_updates=True)
