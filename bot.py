@@ -9,6 +9,8 @@ import aiosqlite
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types
 from aiogram.contrib.fsm_storage.memory import MemoryStorage
+from aiogram.dispatcher import FSMContext
+from aiogram.dispatcher.filters.state import State, StatesGroup
 from aiogram.types import (
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton
@@ -29,6 +31,7 @@ CHEST_COST = 300
 DUEL_MIN_BET = 50
 LOTTERY_TICKET = 100
 ROB_COOLDOWN = 3600
+SPIN_COOLDOWN = 3 * 3600
 
 RARITIES = {
     "common": {"chance": 55, "emoji": "⚪"},
@@ -88,6 +91,11 @@ async def init_db():
                 premium_days INTEGER DEFAULT 0
             )
         """)
+        # Databases created before the spin cooldown don't have this column yet.
+        async with db.execute("PRAGMA table_info(users)") as cur:
+            columns = [row[1] for row in await cur.fetchall()]
+        if "last_spin_time" not in columns:
+            await db.execute("ALTER TABLE users ADD COLUMN last_spin_time INTEGER")
         await db.commit()
 
 async def get_user(user_id: int) -> Optional[Dict]:
@@ -127,6 +135,60 @@ async def add_card(owner_id: int, name: str, universe: str, rarity: str, power: 
         )
         await db.commit()
         return cur.lastrowid
+
+async def spin_card(owner_id: int, name: str, universe: str, rarity: str, power: int):
+    """Award a card if the spin cooldown is over.
+
+    Returns (card_id, 0) on success or (None, seconds_left).
+    """
+    now = int(time.time())  # Unix time, always UTC
+    async with aiosqlite.connect(DB_PATH) as db:
+        # Check and claim in one statement, so rapid repeated requests can't both pass.
+        cur = await db.execute(
+            "UPDATE users SET last_spin_time = ? "
+            "WHERE user_id = ? AND (last_spin_time IS NULL OR last_spin_time <= ?)",
+            (now, owner_id, now - SPIN_COOLDOWN)
+        )
+        if cur.rowcount == 0:
+            async with db.execute("SELECT last_spin_time FROM users WHERE user_id = ?", (owner_id,)) as sel:
+                row = await sel.fetchone()
+            last = row[0] if row and row[0] else now
+            return None, max(1, last + SPIN_COOLDOWN - now)
+        # Same transaction: the cooldown is only spent if the card is saved.
+        cur = await db.execute(
+            "INSERT INTO cards (owner_id, name, universe, rarity, power, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (owner_id, name, universe, rarity, power, now)
+        )
+        await db.commit()
+        return cur.lastrowid, 0
+
+async def find_users(query: str) -> List[Dict]:
+    """Find players by Telegram ID or @username."""
+    query = query.strip()
+    if query.startswith("@"):
+        sql, value = "SELECT * FROM users WHERE username = ? COLLATE NOCASE", query[1:]
+    elif query.isdecimal() and len(query) <= 18:
+        sql, value = "SELECT * FROM users WHERE user_id = ?", int(query)
+    else:
+        return []
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(sql, (value,)) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+async def delete_user(user_id: int):
+    """Remove a player and everything they own, in one transaction."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM market WHERE seller_id = ?", (user_id,))
+        await db.execute("DELETE FROM cards WHERE owner_id = ?", (user_id,))
+        await db.execute("UPDATE users SET marriage_id = 0 WHERE marriage_id = ?", (user_id,))
+        await db.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+        await db.commit()
+
+async def count_users() -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM users") as cur:
+            return (await cur.fetchone())[0]
 
 async def get_user_cards(user_id: int) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
@@ -303,11 +365,17 @@ dp = Dispatcher(bot, storage=storage)
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
+def format_hms(seconds: int) -> str:
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
 # ---------- START ----------
 @dp.message_handler(commands=["start"])
 async def cmd_start(message: types.Message):
     user = message.from_user
     await create_user(user.id, user.username, user.full_name)
+    await update_user(user.id, username=user.username)
     text = (
         f"👋 Hello, <b>{user.full_name}</b>!\n\n"
         "🎴 <b>Anime Universe Card Bot</b>\n"
@@ -343,7 +411,10 @@ async def cmd_random(message: types.Message):
         await create_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
     name, universe, rarity, power = get_random_card()
-    card_id = await add_card(message.from_user.id, name, universe, rarity, power)
+    card_id, wait = await spin_card(message.from_user.id, name, universe, rarity, power)
+    if card_id is None:
+        await message.answer(f"⏳ Next spin in <b>{format_hms(wait)}</b>")
+        return
     emoji = RARITIES[rarity]["emoji"]
     await message.answer(
         f"🎴 You found a card!\n\n"
@@ -364,7 +435,10 @@ async def paimon_card(message: types.Message):
     else:
         name, universe, rarity, power = "Paimon", "Genshin Impact", "mythic", 9500
 
-    card_id = await add_card(message.from_user.id, name, universe, rarity, power)
+    card_id, wait = await spin_card(message.from_user.id, name, universe, rarity, power)
+    if card_id is None:
+        await message.answer(f"⏳ Next spin in <b>{format_hms(wait)}</b>")
+        return
     emoji = RARITIES[rarity]["emoji"]
     await message.answer(
         f"✨ Special card!\n\n"
@@ -1014,6 +1088,61 @@ async def admin_addpromo(message: types.Message):
         return
     await add_promo(code, coins, uses, premium_days)
     await message.answer(f"✅ Promo <b>{code.upper()}</b> created\nCoins: {coins} | Uses: {uses} | Premium: {premium_days}d")
+
+class AdminStates(StatesGroup):
+    waiting_player = State()
+
+def admin_kb():
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("🧹 Clear player profile", callback_data="admin_clear"))
+    kb.add(InlineKeyboardButton("📊 Bot statistics", callback_data="admin_stats"))
+    return kb
+
+def admin_cancel_kb():
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("❌ Cancel", callback_data="admin_cancel"))
+    return kb
+
+@dp.message_handler(commands=["admin"], state="*")
+async def cmd_admin(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Access denied")
+        return
+    await state.finish()
+    await message.answer("🛠 <b>Admin panel</b>", reply_markup=admin_kb())
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("admin_"), state="*")
+async def admin_menu(callback: types.CallbackQuery, state: FSMContext):
+    # Checked on every press: in a group, anyone can tap an admin's buttons.
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Access denied", show_alert=True)
+        return
+    if callback.data == "admin_clear":
+        await AdminStates.waiting_player.set()
+        await callback.message.answer(
+            "Send the player's Telegram ID or @username.", reply_markup=admin_cancel_kb()
+        )
+    elif callback.data == "admin_stats":
+        await callback.message.answer(f"📊 Total users: <b>{await count_users()}</b>")
+    elif callback.data == "admin_cancel":
+        await state.finish()
+        await callback.message.edit_text("Cancelled.")
+    await callback.answer()
+
+@dp.message_handler(state=AdminStates.waiting_player)
+async def admin_clear_player(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await state.finish()
+        return
+    players = await find_users(message.text or "")
+    if len(players) != 1:
+        problem = "Several players have that username, send the ID." if players else "Player not found."
+        await message.answer(f"{problem} Try again or cancel.", reply_markup=admin_cancel_kb())
+        return
+    player_id = players[0]["user_id"]
+    await delete_user(player_id)
+    await state.finish()
+    await message.answer(f"✅ Profile {player_id} cleared: balance, cards, listings and spin cooldown.")
 
 # ====================== START ======================
 async def on_startup(dp):
