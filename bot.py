@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from aiogram.types import (
     ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton,
     BotCommand, BotCommandScopeChat, MenuButtonCommands
 )
+from aiogram.dispatcher.handler import CancelHandler
 from aiogram.dispatcher.middlewares import BaseMiddleware
 from aiogram.utils import executor
 from aiogram.utils.exceptions import MessageNotModified, TelegramAPIError
@@ -47,6 +49,10 @@ SECRET_SHOP_ODDS = 137_000    # 1 in N shop visits
 SECRET_SHOP_PRICE = 23_000
 SECRET_OFFER_LIFETIME = 86400
 DAILY_SHOP_SLOTS = 3
+CHEST_CARDS = 3
+ADMIN_MAX_CHESTS = 10
+ADMIN_MAX_DAYS = 3650
+ADMIN_MAX_COINS = 1_000_000_000
 DAILY_SHOP_PRICES = {
     "common": 200, "rare": 600, "epic": 1500, "legendary": 4000,
     "mythic": 10_000, "secret": SECRET_SHOP_PRICE,
@@ -131,6 +137,8 @@ async def init_db():
                 "UPDATE users SET is_premium = 1 WHERE premium = 1 AND premium_until > ?",
                 (int(time.time()),)
             )
+        if "is_banned" not in columns:
+            await db.execute("ALTER TABLE users ADD COLUMN is_banned INTEGER NOT NULL DEFAULT 0")
         # NULL timezone means "not chosen yet" and is treated as UTC.
         for column in ("timezone", "daily_shop_cards", "daily_shop_date"):
             if column not in columns:
@@ -317,7 +325,8 @@ async def buy_secret(user_id: int, card: tuple) -> str:
 async def buy_listing(market_id: int, buyer_id: int) -> str:
     """Move coins and card together. Returns "ok", "gone", "poor" or "owned"."""
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT seller_id, card_id, price FROM market WHERE id = ?", (market_id,)) as cur:
+        async with db.execute("SELECT seller_id, card_id, price FROM market WHERE id = ? "
+            "AND seller_id NOT IN (SELECT user_id FROM users WHERE is_banned = 1)", (market_id,)) as cur:
             row = await cur.fetchone()
         if not row:
             return "gone"
@@ -441,10 +450,73 @@ async def delete_user(user_id: int):
         await db.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
         await db.commit()
 
-async def count_users() -> int:
+async def admin_change_coins(user_id: int, amount: int) -> int:
+    """Add or (negative) deduct coins, never below zero. Returns the new balance."""
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT COUNT(*) FROM users") as cur:
+        await db.execute("UPDATE users SET coins = MAX(coins + ?, 0) WHERE user_id = ?", (amount, user_id))
+        await db.commit()
+        async with db.execute("SELECT coins FROM users WHERE user_id = ?", (user_id,)) as cur:
             return (await cur.fetchone())[0]
+
+async def clear_player(user_id: int):
+    """Wipe a player's progress. A ban survives the wipe."""
+    user = await get_user(user_id)
+    await delete_user(user_id)
+    if user and user["is_banned"]:
+        await create_user(user_id, user["username"])
+        await update_user(user_id, is_banned=1)
+
+async def economy_stats() -> Dict:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM users) AS users,
+                (SELECT COUNT(*) FROM users WHERE is_banned = 1) AS banned,
+                (SELECT COUNT(*) FROM users WHERE is_premium = 1 AND premium_until > ?) AS premium,
+                (SELECT COALESCE(SUM(coins), 0) FROM users) AS coins,
+                (SELECT COUNT(*) FROM cards) AS cards,
+                (SELECT COUNT(*) FROM cards WHERE rarity = 'secret') AS secrets,
+                (SELECT COUNT(*) FROM market) AS listings
+        """, (int(time.time()),)) as cur:
+            return dict(await cur.fetchone())
+
+async def count_eligible() -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM users WHERE is_banned = 0") as cur:
+            return (await cur.fetchone())[0]
+
+async def mass_reward(kind: str, value: int) -> int:
+    """Apply one reward to every player who isn't banned, in one transaction. Returns how many."""
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        if kind == "coins":
+            cur = await db.execute("UPDATE users SET coins = coins + ? WHERE is_banned = 0", (value,))
+            count = cur.rowcount
+        elif kind == "premium":
+            cur = await db.execute(
+                "UPDATE users SET is_premium = 1, premium_until = MAX(COALESCE(premium_until, 0), ?) + ? "
+                "WHERE is_banned = 0",
+                (now, value * 86400)
+            )
+            count = cur.rowcount
+        elif kind == "cooldown":
+            cur = await db.execute("UPDATE users SET last_spin_time = NULL WHERE is_banned = 0")
+            count = cur.rowcount
+        elif kind == "chest":
+            async with db.execute("SELECT user_id FROM users WHERE is_banned = 0") as cur:
+                players = [row[0] for row in await cur.fetchall()]
+            # get_random_card never returns SECRET cards.
+            await db.executemany(
+                "INSERT INTO cards (owner_id, name, universe, rarity, power, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [(player, *get_random_card(), now) for player in players for _ in range(value * CHEST_CARDS)]
+            )
+            count = len(players)
+        else:
+            raise ValueError(f"Unknown reward: {kind}")
+        await db.commit()
+        return count
 
 async def get_user_cards(user_id: int) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
@@ -463,7 +535,7 @@ async def get_top_players(limit: int = 10) -> List[Dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT user_id, nickname, coins, wins FROM users ORDER BY coins DESC LIMIT ?", (limit,)
+            "SELECT user_id, nickname, coins, wins FROM users WHERE is_banned = 0 ORDER BY coins DESC LIMIT ?", (limit,)
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
@@ -504,6 +576,7 @@ async def get_market_listings(limit: int = 15) -> List[Dict]:
                    c.id as card_id, c.name, c.universe, c.rarity, c.power
             FROM market m
             JOIN cards c ON m.card_id = c.id
+            WHERE m.seller_id NOT IN (SELECT user_id FROM users WHERE is_banned = 1)
             ORDER BY m.created_at DESC LIMIT ?
         """, (limit,)) as cur:
             return [dict(r) for r in await cur.fetchall()]
@@ -691,15 +764,28 @@ async def premium_menu(user_id: int):
 class LanguageMiddleware(BaseMiddleware):
     async def on_pre_process_message(self, message: types.Message, data: dict):
         current_lang.set(await get_language(message.from_user))
-        # A command while the admin panel waits for a player leaves that mode.
+        await self._stop_banned(message.from_user, message.chat, message.answer)
+        # A command while the admin panel or time zone prompt waits for input leaves that mode.
         if message.is_command():
             state = dp.current_state(chat=message.chat.id, user=message.from_user.id)
-            waiting = (AdminStates.waiting_player.state, TimezoneStates.waiting_zone.state)
+            waiting = (*AdminSingle.all_states_names, *AdminMass.all_states_names,
+                       TimezoneStates.waiting_zone.state)
             if await state.get_state() in waiting:
                 await state.finish()
 
     async def on_pre_process_callback_query(self, callback: types.CallbackQuery, data: dict):
         current_lang.set(await get_language(callback.from_user))
+        user = await get_user(callback.from_user.id)
+        if user and user["is_banned"] and not is_admin(callback.from_user.id):
+            await callback.answer(t("banned"), show_alert=True)
+            raise CancelHandler()
+
+    async def _stop_banned(self, tg_user: types.User, chat: types.Chat, answer):
+        user = await get_user(tg_user.id)
+        if user and user["is_banned"] and not is_admin(tg_user.id):
+            if chat.type == "private":  # stay silent in groups
+                await answer(t("banned"))
+            raise CancelHandler()
 
 dp.middleware.setup(LanguageMiddleware())
 
@@ -1253,7 +1339,7 @@ async def duel_accept(callback: types.CallbackQuery):
         return
     user1 = await get_user(challenger_id)
     user2 = await get_user(callback.from_user.id)
-    if not user1 or not user2 or user1["coins"] < bet or user2["coins"] < bet:
+    if not user1 or not user2 or user1["is_banned"] or user1["coins"] < bet or user2["coins"] < bet:
         await callback.answer(t("duel_no_coins"), show_alert=True)
         return
     await add_coins(challenger_id, -bet)
@@ -1431,19 +1517,149 @@ async def admin_addpromo(message: types.Message):
     await add_promo(code, coins, uses, premium_days)
     await message.answer(t("promo_created", code=code.upper(), coins=coins, uses=uses, days=premium_days))
 
-class AdminStates(StatesGroup):
-    waiting_player = State()
+class AdminSingle(StatesGroup):
+    player = State()
+    amount = State()
+    card = State()
+    quantity = State()
+    days = State()
+    ban = State()
+
+class AdminMass(StatesGroup):
+    value = State()
+    confirm = State()
+
+ALL_CARDS = CARD_POOL + SECRET_CARDS
+# action -> button text key
+SINGLE_ACTIONS = {
+    "coins": "admin_coins_btn", "card": "admin_card_btn", "chest": "admin_chest_btn",
+    "premium": "admin_premium_btn", "cooldown": "admin_cooldown_btn", "ban": "admin_ban_btn",
+    "inspect": "admin_inspect_btn", "clear": "admin_clear_btn",
+}
+MASS_REWARDS = {
+    "coins": "mass_coins_btn", "chest": "mass_chest_btn",
+    "premium": "mass_premium_btn", "cooldown": "mass_cooldown_btn",
+}
 
 def admin_kb():
     kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton(t("admin_clear_btn"), callback_data="admin_clear"))
-    kb.add(InlineKeyboardButton(t("admin_stats_btn"), callback_data="admin_stats"))
+    for action, key in SINGLE_ACTIONS.items():
+        kb.add(InlineKeyboardButton(t(key), callback_data=f"admin_single:start:{action}"))
+    kb.add(InlineKeyboardButton(t("admin_mass_btn"), callback_data="admin_mass:menu"))
+    kb.add(InlineKeyboardButton(t("admin_stats_btn"), callback_data="admin:stats"))
+    kb.add(InlineKeyboardButton(t("cancel_btn"), callback_data="admin:cancel"))
     return kb
 
-def admin_cancel_kb():
-    kb = InlineKeyboardMarkup()
-    kb.add(InlineKeyboardButton(t("cancel_btn"), callback_data="admin_cancel"))
+def admin_cancel_kb(*buttons: InlineKeyboardButton, row_width: int = 1):
+    """The given buttons, always followed by Cancel."""
+    kb = InlineKeyboardMarkup(row_width=row_width)
+    kb.add(*buttons)
+    kb.row(InlineKeyboardButton(t("cancel_btn"), callback_data="admin:cancel"))
     return kb
+
+def rarity_kb():
+    return admin_cancel_kb(*[
+        InlineKeyboardButton(
+            f"{data['emoji']} {rarity_name(rarity)}", callback_data=f"admin_single:rarity:{rarity}"
+        ) for rarity, data in RARITIES.items()
+    ], row_width=2)
+
+def card_list_kb(indexes: List[int]):
+    return admin_cancel_kb(*[
+        InlineKeyboardButton(
+            f"{RARITIES[ALL_CARDS[i][2]]['emoji']} {ALL_CARDS[i][0]}", callback_data=f"admin_single:pick:{i}"
+        ) for i in indexes
+    ])
+
+def parse_number(text: Optional[str], low: int, high: int) -> Optional[int]:
+    try:
+        number = int((text or "").strip().replace(",", "").replace(" ", ""))
+    except ValueError:
+        return None
+    return number if low <= number <= high else None
+
+def when(timestamp: Optional[int]) -> str:
+    if not timestamp:
+        return "—"
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+async def inspect_report(user_id: int) -> str:
+    premium_until = await check_premium(user_id)
+    user = await get_user(user_id)
+    cards = await get_user_cards(user_id)
+    now = int(time.time())
+    cooldown = PREMIUM_SPIN_COOLDOWN if premium_until else SPIN_COOLDOWN
+    spin_left = max(0, (user["last_spin_time"] or 0) + cooldown - now)
+    bonus_left = max(0, (user["last_daily"] or 0) + 86400 - now)
+    counts = ", ".join(
+        f"{rarity_name(r)}: {sum(c['rarity'] == r for c in cards)}" for r in RARITIES
+    )
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM market WHERE seller_id = ?", (user_id,)) as cur:
+            listings = (await cur.fetchone())[0]
+    # Raw row, escaped: names are typed by players and may contain "<".
+    raw = "\n".join(
+        f"{column}: {html.escape(str(value)[:200])}"
+        for column, value in user.items() if column != "daily_shop_cards"
+    )
+    shop = json.loads(user["daily_shop_cards"] or "[]")
+    shop_text = ", ".join(f"{c['name']}{' ✅' if c['sold'] else ''}" for c in shop) or "—"
+    best = "\n".join(f"#{c['id']} {c['name']} ({rarity_name(c['rarity'])})" for c in cards[:15])
+    return t(
+        "admin_report", id=user_id, raw=raw, premium=when(premium_until),
+        spin=format_hms(spin_left), bonus=format_hms(bonus_left), cards=len(cards),
+        counts=counts, listings=listings, shop=shop_text, best=best or "—"
+    )
+
+async def grant_card(user_id: int, card: tuple) -> str:
+    try:
+        card_id = await add_card(user_id, *card)
+    except sqlite3.IntegrityError:
+        return t("admin_secret_owned", id=user_id, name=card[0])
+    return t("gave_card", name=card[0], card=card_id, id=user_id)
+
+async def player_chosen(message: types.Message, state: FSMContext, action: str, player_id: int):
+    """Second step of a single-player action, once the player is known."""
+    await state.update_data(player_id=player_id)
+    if action == "coins":
+        await AdminSingle.amount.set()
+        user = await get_user(player_id)
+        await message.answer(t("admin_ask_amount", coins=user["coins"]), reply_markup=admin_cancel_kb())
+    elif action == "card":
+        await AdminSingle.card.set()
+        await message.answer(t("admin_ask_card"), reply_markup=rarity_kb())
+    elif action == "chest":
+        await AdminSingle.quantity.set()
+        await message.answer(t("admin_ask_chests", max=ADMIN_MAX_CHESTS), reply_markup=admin_cancel_kb())
+    elif action == "premium":
+        await AdminSingle.days.set()
+        status = premium_status(await check_premium(player_id))
+        await message.answer(t("admin_ask_days", status=status), reply_markup=admin_cancel_kb())
+    elif action == "ban":
+        if is_admin(player_id):
+            await state.finish()
+            await message.answer(t("admin_cannot_ban"))
+            return
+        await AdminSingle.ban.set()
+        banned = (await get_user(player_id))["is_banned"]
+        button = InlineKeyboardButton(
+            t("admin_do_unban" if banned else "admin_do_ban"),
+            callback_data=f"admin_single:ban:{player_id}:{0 if banned else 1}"
+        )
+        await message.answer(
+            t("admin_is_banned" if banned else "admin_not_banned", id=player_id),
+            reply_markup=admin_cancel_kb(button)
+        )
+    else:  # actions that need nothing more
+        await state.finish()
+        if action == "cooldown":
+            await update_user(player_id, last_spin_time=None, last_daily=0)
+            await message.answer(t("admin_cooldowns_reset", id=player_id))
+        elif action == "inspect":
+            await message.answer(await inspect_report(player_id))
+        elif action == "clear":
+            await clear_player(player_id)
+            await message.answer(t("profile_cleared", id=player_id))
 
 @dp.message_handler(commands=["admin"], state="*")
 async def cmd_admin(message: types.Message, state: FSMContext):
@@ -1453,38 +1669,179 @@ async def cmd_admin(message: types.Message, state: FSMContext):
     await state.finish()
     await message.answer(t("admin_panel"), reply_markup=admin_kb())
 
-@dp.callback_query_handler(lambda c: c.data and c.data.startswith("admin_"), state="*")
-async def admin_menu(callback: types.CallbackQuery, state: FSMContext):
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("admin:"), state="*")
+async def admin_common(callback: types.CallbackQuery, state: FSMContext):
     # Checked on every press: in a group, anyone can tap an admin's buttons.
     if not is_admin(callback.from_user.id):
         await callback.answer(t("access_denied"), show_alert=True)
         return
-    if callback.data == "admin_clear":
-        await AdminStates.waiting_player.set()
-        await callback.message.answer(
-            t("send_player"), reply_markup=admin_cancel_kb()
-        )
-    elif callback.data == "admin_stats":
-        await callback.message.answer(t("total_users", count=await count_users()))
-    elif callback.data == "admin_cancel":
+    if callback.data == "admin:cancel":
         await state.finish()
         await callback.message.edit_text(t("cancelled"))
+    elif callback.data == "admin:stats":
+        stats = await economy_stats()
+        await callback.message.answer(t("admin_stats", **{k: f"{v:,}" for k, v in stats.items()}))
     await callback.answer()
 
-@dp.message_handler(state=AdminStates.waiting_player)
-async def admin_clear_player(message: types.Message, state: FSMContext):
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("admin_single:"), state="*")
+async def admin_single_button(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer(t("access_denied"), show_alert=True)
+        return
+    _, step, *args = callback.data.split(":")
+    message = callback.message
+    if step == "start" and args[0] in SINGLE_ACTIONS:
+        await state.finish()
+        await AdminSingle.player.set()
+        await state.update_data(action=args[0])
+        await message.answer(
+            f"{t(SINGLE_ACTIONS[args[0]])}\n{t('send_player')}", reply_markup=admin_cancel_kb()
+        )
+        await callback.answer()
+        return
+
+    # Later steps only count while their own flow is still open.
+    current = await state.get_state()
+    player_id = (await state.get_data()).get("player_id")
+    if step in ("rarity", "pick") and current == AdminSingle.card.state:
+        if step == "rarity":
+            indexes = [i for i, card in enumerate(ALL_CARDS) if card[2] == args[0]]
+            await message.answer(t("admin_pick_card"), reply_markup=card_list_kb(indexes))
+        else:
+            await state.finish()
+            await message.answer(await grant_card(player_id, ALL_CARDS[int(args[0])]))
+    elif step == "ban" and current == AdminSingle.ban.state and player_id == int(args[0]):
+        await state.finish()
+        banned = int(args[1])
+        await update_user(player_id, is_banned=banned)
+        await message.edit_text(t("admin_banned" if banned else "admin_unbanned", id=player_id))
+    else:
+        await callback.answer(t("admin_outdated"), show_alert=True)
+        return
+    await callback.answer()
+
+@dp.message_handler(state=AdminSingle.all_states)
+async def admin_single_input(message: types.Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         await state.finish()
         return
-    players = await find_users(message.text or "")
-    if len(players) != 1:
-        key = "several_players" if players else "player_not_found"
-        await message.answer(t(key), reply_markup=admin_cancel_kb())
+    current = await state.get_state()
+    data = await state.get_data()
+    player_id = data.get("player_id")
+
+    if current == AdminSingle.player.state:
+        players = await find_users(message.text or "")
+        if len(players) != 1:
+            key = "several_players" if players else "player_not_found"
+            await message.answer(t(key), reply_markup=admin_cancel_kb())
+            return
+        await player_chosen(message, state, data["action"], players[0]["user_id"])
+    elif current == AdminSingle.amount.state:
+        amount = parse_number(message.text, -ADMIN_MAX_COINS, ADMIN_MAX_COINS)
+        if not amount:
+            await message.answer(t("admin_bad_number"), reply_markup=admin_cancel_kb())
+            return
+        await state.finish()
+        balance = await admin_change_coins(player_id, amount)
+        await message.answer(t("admin_coins_done", id=player_id, amount=f"{amount:+,}", coins=f"{balance:,}"))
+    elif current == AdminSingle.card.state:
+        query = (message.text or "").strip().lower()
+        indexes = [i for i, card in enumerate(ALL_CARDS) if query and query in card[0].lower()]
+        if not indexes:
+            await message.answer(t("admin_no_card"), reply_markup=rarity_kb())
+            return
+        await message.answer(t("admin_pick_card"), reply_markup=card_list_kb(indexes[:20]))
+    elif current == AdminSingle.quantity.state:
+        quantity = parse_number(message.text, 1, ADMIN_MAX_CHESTS)
+        if quantity is None:
+            await message.answer(t("admin_bad_number"), reply_markup=admin_cancel_kb())
+            return
+        await state.finish()
+        names = []
+        for _ in range(quantity * CHEST_CARDS):
+            card = get_random_card()
+            await add_card(player_id, *card)
+            names.append(f"{RARITIES[card[2]]['emoji']} {card[0]}")
+        await message.answer(t("admin_chests_done", id=player_id, count=quantity, cards="\n".join(names)))
+    elif current == AdminSingle.days.state:
+        days = parse_number(message.text, 0, ADMIN_MAX_DAYS)
+        if days is None:
+            await message.answer(t("admin_bad_number"), reply_markup=admin_cancel_kb())
+            return
+        await state.finish()
+        if days:
+            await extend_premium(player_id, days)
+        else:
+            await update_user(player_id, is_premium=0, premium_until=None, premium=0)
+        status = premium_status(await check_premium(player_id))
+        await message.answer(t("admin_premium_done", id=player_id, status=status))
+    else:  # AdminSingle.ban waits for a button
+        await message.answer(t("admin_use_buttons"), reply_markup=admin_cancel_kb())
+
+def reward_label(kind: str, value: int) -> str:
+    return t(f"mass_{kind}_label", value=f"{value:,}")
+
+async def ask_mass_confirmation(message: types.Message, state: FSMContext, kind: str, value: int):
+    # The token ties the button to this exact reward, and only works once.
+    token = str(random.randrange(10**9))
+    await AdminMass.confirm.set()
+    await state.set_data({"kind": kind, "value": value, "token": token})
+    button = InlineKeyboardButton(t("confirm_btn"), callback_data=f"admin_mass:confirm:{token}")
+    await message.answer(
+        t("mass_confirm", reward=reward_label(kind, value), count=f"{await count_eligible():,}"),
+        reply_markup=admin_cancel_kb(button)
+    )
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("admin_mass:"), state="*")
+async def admin_mass_button(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer(t("access_denied"), show_alert=True)
         return
-    player_id = players[0]["user_id"]
-    await delete_user(player_id)
-    await state.finish()
-    await message.answer(t("profile_cleared", id=player_id))
+    _, step, *args = callback.data.split(":")
+    message = callback.message
+    if step == "menu":
+        await state.finish()
+        buttons = [
+            InlineKeyboardButton(t(key), callback_data=f"admin_mass:type:{kind}")
+            for kind, key in MASS_REWARDS.items()
+        ]
+        await message.answer(t("mass_choose"), reply_markup=admin_cancel_kb(*buttons))
+    elif step == "type" and args[0] in MASS_REWARDS:
+        await state.finish()
+        kind = args[0]
+        if kind == "cooldown":
+            await ask_mass_confirmation(message, state, kind, 0)
+        else:
+            await AdminMass.value.set()
+            await state.set_data({"kind": kind})
+            await message.answer(t(f"mass_ask_{kind}", max=ADMIN_MAX_CHESTS), reply_markup=admin_cancel_kb())
+    elif step == "confirm":
+        data = await state.get_data()
+        if await state.get_state() != AdminMass.confirm.state or data.get("token") != args[0]:
+            await callback.answer(t("admin_outdated"), show_alert=True)
+            return
+        await state.finish()  # before the update, so a second tap finds nothing to do
+        count = await mass_reward(data["kind"], data["value"])
+        await message.edit_text(
+            t("mass_done", reward=reward_label(data["kind"], data["value"]), count=f"{count:,}")
+        )
+    await callback.answer()
+
+@dp.message_handler(state=AdminMass.all_states)
+async def admin_mass_input(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await state.finish()
+        return
+    if await state.get_state() != AdminMass.value.state:
+        await message.answer(t("admin_use_buttons"), reply_markup=admin_cancel_kb())
+        return
+    kind = (await state.get_data())["kind"]
+    limit = {"coins": ADMIN_MAX_COINS, "chest": ADMIN_MAX_CHESTS, "premium": ADMIN_MAX_DAYS}[kind]
+    value = parse_number(message.text, 1, limit)
+    if value is None:
+        await message.answer(t("admin_bad_number"), reply_markup=admin_cancel_kb())
+        return
+    await ask_mass_confirmation(message, state, kind, value)
 
 # ---------- TIME ZONE & DAILY SHOP ----------
 class TimezoneStates(StatesGroup):
