@@ -383,7 +383,89 @@ TEXTS = {
         "Send the player's Telegram ID or @username.",
         "Отправьте Telegram ID или @username игрока.",
     ),
-    "total_users": ("📊 Total users: <b>{count}</b>", "📊 Всего пользователей: <b>{count}</b>"),
+    "banned": ("🚫 You are banned from this bot.", "🚫 Вы заблокированы в этом боте."),
+    "admin_coins_btn": ("💰 Give/Deduct Coins", "💰 Выдать/списать монеты"),
+    "admin_card_btn": ("🃏 Give a card", "🃏 Выдать карту"),
+    "admin_chest_btn": ("🎁 Give chests", "🎁 Выдать сундуки"),
+    "admin_premium_btn": ("👑 Grant/Revoke Premium", "👑 Выдать/отозвать Премиум"),
+    "admin_cooldown_btn": ("⏳ Reset cooldowns", "⏳ Сбросить перезарядки"),
+    "admin_ban_btn": ("🔨 Ban/Unban", "🔨 Бан/разбан"),
+    "admin_inspect_btn": ("🔍 Inspect profile", "🔍 Профиль игрока"),
+    "admin_mass_btn": ("🎉 Give Reward to All", "🎉 Награда всем"),
+    "admin_ask_amount": (
+        "Balance: {coins}🪙\nSend the amount: positive to add, negative to deduct.",
+        "Баланс: {coins}🪙\nОтправьте сумму: положительную — выдать, отрицательную — списать.",
+    ),
+    "admin_coins_done": ("✅ {id}: {amount}🪙, balance {coins}🪙", "✅ {id}: {amount}🪙, баланс {coins}🪙"),
+    "admin_ask_card": (
+        "Choose a rarity, or type part of a card name.",
+        "Выберите редкость или напишите часть названия карты.",
+    ),
+    "admin_pick_card": ("Choose the card:", "Выберите карту:"),
+    "admin_no_card": ("No card matches. Try again.", "Такой карты нет. Попробуйте ещё."),
+    "admin_secret_owned": (
+        "❌ {id} already owns {name}. SECRET cards can't be stacked.",
+        "❌ У {id} уже есть {name}. SECRET-карты не складываются.",
+    ),
+    "admin_ask_chests": (
+        "How many chests (1–{max})? Each gives 3 random cards.",
+        "Сколько сундуков (1–{max})? В каждом 3 случайные карты.",
+    ),
+    "admin_chests_done": ("✅ {id}: chests opened: {count}\n{cards}", "✅ {id}: открыто сундуков: {count}\n{cards}"),
+    "admin_ask_days": (
+        "Premium: {status}\nSend the number of days to add, or 0 to revoke.",
+        "Премиум: {status}\nСколько дней добавить? 0 — отозвать.",
+    ),
+    "admin_premium_done": ("✅ {id}: Premium {status}", "✅ {id}: Премиум {status}"),
+    "admin_cooldowns_reset": (
+        "✅ {id}: /random and /bonus are ready.", "✅ {id}: /random и /bonus снова доступны.",
+    ),
+    "admin_cannot_ban": ("Admins can't be banned.", "Администратора нельзя заблокировать."),
+    "admin_is_banned": ("{id} is banned.", "{id} заблокирован."),
+    "admin_not_banned": ("{id} is not banned.", "{id} не заблокирован."),
+    "admin_do_ban": ("🔨 Ban", "🔨 Заблокировать"),
+    "admin_do_unban": ("✅ Unban", "✅ Разблокировать"),
+    "admin_banned": ("🔨 {id} is now banned.", "🔨 {id} теперь заблокирован."),
+    "admin_unbanned": ("✅ {id} is unbanned.", "✅ {id} разблокирован."),
+    "admin_report": (
+        "🔍 <b>Player {id}</b>\n\n{raw}\n\n<b>Premium until:</b> {premium}\n"
+        "<b>/random in:</b> {spin}\n<b>/bonus in:</b> {bonus}\n<b>Cards:</b> {cards} ({counts})\n"
+        "<b>Market listings:</b> {listings}\n<b>Daily shop:</b> {shop}\n\n<b>Strongest cards:</b>\n{best}",
+        "🔍 <b>Игрок {id}</b>\n\n{raw}\n\n<b>Премиум до:</b> {premium}\n"
+        "<b>/random через:</b> {spin}\n<b>/bonus через:</b> {bonus}\n<b>Карты:</b> {cards} ({counts})\n"
+        "<b>Лоты на рынке:</b> {listings}\n<b>Ежедневный магазин:</b> {shop}\n\n<b>Сильнейшие карты:</b>\n{best}",
+    ),
+    "admin_stats": (
+        "📊 <b>Bot statistics</b>\n\nUsers: {users}\nBanned: {banned}\nActive Premium: {premium}\n"
+        "Coins in circulation: {coins}🪙\nCards: {cards}\nSECRET cards: {secrets}\nMarket listings: {listings}",
+        "📊 <b>Статистика бота</b>\n\nПользователи: {users}\nЗаблокированы: {banned}\n"
+        "Активный Премиум: {premium}\nМонет в обороте: {coins}🪙\nКарт: {cards}\nSECRET-карт: {secrets}\n"
+        "Лотов на рынке: {listings}",
+    ),
+    "admin_bad_number": ("That number isn't valid. Try again.", "Неверное число. Попробуйте ещё."),
+    "admin_use_buttons": ("Use the buttons above, or cancel.", "Используйте кнопки выше или отмените."),
+    "admin_outdated": ("This step has expired. Open /admin again.", "Шаг устарел. Откройте /admin заново."),
+    "mass_choose": ("Choose the reward for all players:", "Выберите награду для всех игроков:"),
+    "mass_coins_btn": ("💰 Coins", "💰 Монеты"),
+    "mass_chest_btn": ("🎁 Chests", "🎁 Сундуки"),
+    "mass_premium_btn": ("👑 Premium days", "👑 Дни Премиума"),
+    "mass_cooldown_btn": ("⏳ Reset /random cooldown", "⏳ Сбросить перезарядку /random"),
+    "mass_ask_coins": ("How many Coins for each player?", "Сколько монет каждому игроку?"),
+    "mass_ask_chest": ("How many chests for each player (1–{max})?", "Сколько сундуков каждому (1–{max})?"),
+    "mass_ask_premium": ("How many Premium days for each player?", "Сколько дней Премиума каждому?"),
+    "mass_coins_label": ("{value} Coins", "монеты: {value}"),
+    "mass_chest_label": ("chests: {value}", "сундуки: {value}"),
+    "mass_premium_label": ("Premium days: {value}", "дни Премиума: {value}"),
+    "mass_cooldown_label": ("a /random cooldown reset", "сброс перезарядки /random"),
+    "mass_confirm": (
+        "Reward: <b>{reward}</b>\nEligible players: <b>{count}</b>\n\nPlayers are not notified.",
+        "Награда: <b>{reward}</b>\nПолучателей: <b>{count}</b>\n\nИгрокам не придут уведомления.",
+    ),
+    "confirm_btn": ("✅ Confirm", "✅ Подтвердить"),
+    "mass_done": (
+        "✅ Granted {reward} to {count} active players.",
+        "✅ Выдано — {reward}. Получателей: {count}.",
+    ),
     "cancelled": ("Cancelled.", "Отменено."),
     "several_players": (
         "Several players have that username, send the ID. Try again or cancel.",
